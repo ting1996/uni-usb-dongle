@@ -72,6 +72,19 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME usb_gamepad_backend COMMAND usb_gamepad_backend_test)
 
+    add_executable(usb_profiles_test tests/usb_profiles_test.c)
+    target_include_directories(usb_profiles_test PRIVATE
+        tests/usb_stubs firmware/include include)
+    target_link_libraries(usb_profiles_test PRIVATE dongle_core)
+    target_compile_features(usb_profiles_test PRIVATE c_std_11)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(usb_profiles_test PRIVATE
+            -Wall -Wextra -Wpedantic -Werror)
+    elseif(MSVC)
+        target_compile_options(usb_profiles_test PRIVATE /W4)
+    endif()
+    add_test(NAME usb_profiles COMMAND usb_profiles_test)
+
     add_executable(output_profile_test tests/output_profile_test.c)
     target_link_libraries(output_profile_test PRIVATE dongle_core)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")

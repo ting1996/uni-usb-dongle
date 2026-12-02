@@ -20,6 +20,7 @@ void dongle_usb_hid_get_feature(uint8_t *data)
 static dongle_output_profile_t test_profile = DONGLE_PROFILE_GENERIC;
 static dongle_dualsense_poll_rate_t test_ds_poll_rate = DONGLE_DS_POLL_250HZ;
 static uint8_t test_gamepad_count = DONGLE_USB_GAMEPAD_COUNT;
+static bool test_has_audio = true;
 static uint8_t test_local_mac[6] = { 0xb4, 0x0e, 0xcf, 0x35, 0x9b, 0xc8 };
 static bool mock_ds_feat_enabled;
 static uint8_t mock_ds_feat_05[41];
@@ -37,10 +38,10 @@ static uint32_t bt_ds_feat_len;
 dongle_output_profile_t dongle_usb_profile(void) { return test_profile; }
 dongle_dualsense_poll_rate_t dongle_usb_profile_dualsense_poll_rate(void) { return test_ds_poll_rate; }
 uint8_t dongle_usb_profile_gamepad_count(void) { return test_gamepad_count; }
-uint8_t dongle_usb_profile_gamepad_first_interface(void) { return 3U; }
+uint8_t dongle_usb_profile_gamepad_first_interface(void) { return test_has_audio ? 3U : 0U; }
 uint8_t dongle_usb_profile_mgmt_interface(void)
 {
-    return (uint8_t)(3U + dongle_usb_profile_gamepad_count());
+    return (uint8_t)(dongle_usb_profile_gamepad_first_interface() + dongle_usb_profile_gamepad_count());
 }
 uint8_t dongle_usb_profile_gamepad_out_ep(uint8_t slot)
 {
@@ -615,6 +616,29 @@ int main(void)
     poll_at(3015);
     CHECK(sends[0] == pre_ota_sends + 1U);
     complete_both();
+
+    /* Zero active gamepads & no audio: only Management HID (interface 0) is attached. */
+    test_profile = DONGLE_PROFILE_DUALSENSE;
+    test_gamepad_count = 0U;
+    test_has_audio = false;
+    interface_count = 0U;
+    in_ep_count = 0U;
+    out_ep_count = 0U;
+    const unsigned zero_gp_sends = sends[0];
+    const unsigned zero_gp_reads = reads[0];
+    dongle_usb_gamepad_attach(0);
+    CHECK(interface_count == 1U && in_ep_count == 0U && out_ep_count == 0U);
+    dongle_usb_gamepad_event(USBD_EVENT_CONFIGURED);
+    poll_at(3020);
+    CHECK(sends[0] == zero_gp_sends && reads[0] == zero_gp_reads);
+    CHECK(!dongle_usb_gamepad_test(0, input, 9));
+    uint8_t mgmt_set_buf[1U + DONGLE_HID_FEATURE_SIZE] = { DONGLE_HID_REPORT_ID, 0x5AU, 0xA5U };
+    usbd_hid_set_report(0, 0U, DONGLE_HID_REPORT_ID, 3U, mgmt_set_buf, sizeof(mgmt_set_buf));
+    uint8_t mgmt_get_buf[1U + DONGLE_HID_FEATURE_SIZE] = { 0 };
+    uint8_t *mgmt_get_ptr = mgmt_get_buf;
+    uint32_t mgmt_get_len = 0U;
+    usbd_hid_get_report(0, 0U, DONGLE_HID_REPORT_ID, 3U, &mgmt_get_ptr, &mgmt_get_len);
+    CHECK(mgmt_get_len == sizeof(mgmt_get_buf) && mgmt_get_buf[1] == 0x5AU && mgmt_get_buf[2] == 0xA5U);
 
     puts("USB gamepad backend tests passed");
     return 0;

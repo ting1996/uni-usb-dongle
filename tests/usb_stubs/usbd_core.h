@@ -3,6 +3,13 @@
 #include <stdint.h>
 #define USB_NOCACHE_RAM_SECTION
 #define USB_MEM_ALIGNX _Alignas(64)
+#define USB_SPEED_FULL 1U
+#define USB_SPEED_HIGH 2U
+struct usb_msosv1_descriptor {
+    const uint8_t *string;
+    uint8_t vendor_code;
+    const uint8_t *compat_id;
+};
 enum { USBD_EVENT_CONFIGURED, USBD_EVENT_RESUME, USBD_EVENT_SUSPEND,
        USBD_EVENT_RESET, USBD_EVENT_DISCONNECTED, USBD_EVENT_DEINIT };
 struct usbd_interface { int unused; };

@@ -240,7 +240,8 @@ static DONGLE_TCM_CODE size_t encode_gamepad_report(
 
 static uint8_t active_gamepad_count(void)
 {
-    return dongle_usb_profile_gamepad_count() == 2U ? 2U : 1U;
+    const uint8_t count = dongle_usb_profile_gamepad_count();
+    return count <= DONGLE_USB_GAMEPAD_COUNT ? count : 0U;
 }
 
 static DONGLE_TCM_CODE void gamepad_out_complete(uint8_t busid, uint8_t ep, uint32_t nbytes)
@@ -365,7 +366,7 @@ void dongle_usb_gamepad_event(uint8_t event)
 static bool submit(uint8_t index, const uint8_t *report, size_t size,
                    bool diagnostic)
 {
-    if (index >= DONGLE_USB_GAMEPAD_COUNT || report == NULL ||
+    if (index >= active_gamepad_count() || report == NULL ||
         size != DONGLE_USB_GAMEPAD_REPORT_SIZE || report[8] > 8U) {
         return false;
     }

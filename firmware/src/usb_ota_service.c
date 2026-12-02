@@ -754,8 +754,8 @@ static void usb_ota_task(void *argument)
 
     for (;;) {
         if (session.handle == NULL) {
-            (void)dongle_usb_profile_set_connected_controllers(
-                dongle_bluetooth_connected());
+            (void)dongle_usb_profile_set_connected_devices(
+                dongle_bluetooth_connected_devices());
         }
         if (session.handle == NULL && dongle_usb_profile_pending()) {
             const TickType_t wait_start = xTaskGetTickCount();

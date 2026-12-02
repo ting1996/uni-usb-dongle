@@ -173,7 +173,7 @@ static DONGLE_TCM_CODE void audio_received(uint8_t id, uint8_t ep, uint32_t size
 {
     if (id != bus || ep != 3 || !opened) return;
     size_t written = 0;
-    const bool ds_quad = dongle_usb_profile() == DONGLE_PROFILE_DUALSENSE &&
+    const bool ds_quad = dongle_usb_profile_has_dualsense_audio() &&
                          !dongle_usb_profile_dualsense_split_audio();
     if (ds_quad) {
         if (size > 0U && size <= 392U && (size % 8U) == 0U) {
@@ -281,14 +281,15 @@ void usbd_audio_open(uint8_t id, uint8_t intf)
 {
     if (id != bus) return;
     const bool split = dongle_usb_profile_dualsense_split_audio();
+    const bool has_hp = dongle_usb_profile_has_headphone_audio();
     if (split && intf == 1U) {
         ds_pcm_wr_pos = 0U;
         ds_pcm_wr_idx = 0U;
         ds_pcm_ready = false;
         ds_opened = true;
         if (usbd_ep_start_read(bus, 0x02U, ds_haptics_packet, 392U)) ++errors;
-    } else if ((split && intf == 6U) || (!split && intf == 1U)) {
-        const bool ds_quad = !split && dongle_usb_profile() == DONGLE_PROFILE_DUALSENSE;
+    } else if ((split && has_hp && intf == 6U) || (!split && intf == 1U)) {
+        const bool ds_quad = dongle_usb_profile_has_dualsense_audio() && !split;
         if (ds_quad) {
             (void)dongle_ds_haptics_reset(&ds_haptics);
             if (usb_sample_rate_hz != 48000U) {
@@ -314,11 +315,12 @@ void usbd_audio_close(uint8_t id, uint8_t intf)
 {
     if (id != bus) return;
     const bool split = dongle_usb_profile_dualsense_split_audio();
+    const bool has_hp = dongle_usb_profile_has_headphone_audio();
     if (split && intf == 1U) {
         ds_opened = false;
         ds_pcm_wr_pos = 0U;
         ds_pcm_ready = false;
-    } else if ((split && intf == 6U) || (!split && intf == 1U)) {
+    } else if ((split && has_hp && intf == 6U) || (!split && intf == 1U)) {
         opened = false;
         if (!split && dongle_ds_haptics_reset(&ds_haptics)) {
             dongle_bluetooth_send_dualsense_audio_haptics(0U, 0U, 0U);
@@ -335,7 +337,7 @@ void usbd_audio_set_sampling_freq(uint8_t id, uint8_t ep, uint32_t sampling_freq
     if (ep == 0x02U) {
         return;
     }
-    const bool ds_quad = dongle_usb_profile() == DONGLE_PROFILE_DUALSENSE &&
+    const bool ds_quad = dongle_usb_profile_has_dualsense_audio() &&
                          !dongle_usb_profile_dualsense_split_audio();
     const bool valid_rate = ds_quad
         ? (sampling_freq == 48000U)
@@ -353,7 +355,7 @@ uint32_t usbd_audio_get_sampling_freq(uint8_t id, uint8_t ep)
     (void)id;
     if (ep == 0x84U) return 16000U;
     if (ep == 0x02U) return 48000U;
-    if (dongle_usb_profile() == DONGLE_PROFILE_DUALSENSE &&
+    if (dongle_usb_profile_has_dualsense_audio() &&
         !dongle_usb_profile_dualsense_split_audio()) {
         return 48000U;
     }
@@ -582,11 +584,18 @@ void dongle_usb_audio_attach(uint8_t id)
     ds_playback_volume_db = 0;
     mic_opened = false;
     mic_busy = false;
+    if (!dongle_usb_profile_has_primary_audio()) {
+        return;
+    }
     const uint8_t n_ent = (uint8_t)(sizeof(audio_entities) / sizeof(audio_entities[0]));
     usbd_add_interface(bus, usbd_audio_init_intf(bus, &control, 0x100, audio_entities, n_ent));
     usbd_add_interface(bus, usbd_audio_init_intf(bus, &stream, 0x100, audio_entities, n_ent));
     usbd_add_interface(bus, usbd_audio_init_intf(bus, &mic_stream, 0x100, audio_entities, n_ent));
-    usbd_add_endpoint(bus, &out_endpoint); usbd_add_endpoint(bus, &mic_endpoint);
+    if (!dongle_usb_profile_dualsense_split_audio() ||
+        dongle_usb_profile_has_headphone_audio()) {
+        usbd_add_endpoint(bus, &out_endpoint);
+    }
+    usbd_add_endpoint(bus, &mic_endpoint);
     if (dongle_usb_profile_dualsense_split_audio()) {
         usbd_add_endpoint(bus, &ds_out_endpoint);
     }
@@ -594,7 +603,7 @@ void dongle_usb_audio_attach(uint8_t id)
 void dongle_usb_audio_attach_headphone(uint8_t id)
 {
     bus = id;
-    if (!dongle_usb_profile_dualsense_split_audio()) {
+    if (!dongle_usb_profile_has_headphone_audio()) {
         return;
     }
     const uint8_t n_ent = (uint8_t)(sizeof(audio_entities) / sizeof(audio_entities[0]));
