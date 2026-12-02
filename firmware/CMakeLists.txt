@@ -76,7 +76,7 @@ set_source_files_properties(${LDAC_SOURCES} PROPERTIES
     COMPILE_DEFINITIONS "__unused=;_32BIT_FIXED_POINT=1;LDAC_TCM_CODE=1"
     COMPILE_OPTIONS "-O3;-Wno-unused-parameter;-Wno-sign-compare;-Wno-unused-variable;-Wno-unused-but-set-variable;-Wno-implicit-fallthrough;-Wno-maybe-uninitialized"
 )
-target_sources(app PRIVATE
+set(APP_SOURCES
     ../src/core/a2dp_packetizer.c
     ../src/core/a2dp_source.c
     ../src/core/audio_stream.c
@@ -97,13 +97,20 @@ target_sources(app PRIVATE
     src/a2dp_encoder.c
     src/bluetooth_storage.c
     src/bluetooth.c
-    ${THIRD_PARTY_CODEC_SOURCES}
     src/mic_pipeline.c
     src/usb_audio.c
     src/usb_gamepad.c
     src/usb_hid_transport.c
     src/usb_ota_service.c
     src/usb_profiles.c
+)
+set_source_files_properties(${APP_SOURCES} main.c PROPERTIES
+    COMPILE_OPTIONS "-Wall;-Wextra;-Wundef;-Wshadow;-Wstrict-prototypes;-Wnull-dereference;-Wformat=2;-Wdouble-promotion;-fstack-usage;-Wstack-usage=2048"
+)
+sdk_add_link_options("-Wl,--print-memory-usage")
+target_sources(app PRIVATE
+    ${APP_SOURCES}
+    ${THIRD_PARTY_CODEC_SOURCES}
 )
 target_link_libraries(app ${BL_SDK_BASE}/components/multimedia/opus/libopus.a m)
 sdk_set_main_file(main.c)

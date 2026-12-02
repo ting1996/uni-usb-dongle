@@ -218,24 +218,33 @@ static uint32_t ds_sensor_ts_step(dongle_dualsense_poll_rate_t rate)
     return 12000U;
 }
 
-static DONGLE_TCM_CODE size_t encode_gamepad_report(
-    uint8_t slot, dongle_output_profile_t profile, uint8_t out[64])
+static DONGLE_TCM_CODE size_t encode_gamepad_report_snapshot(
+    uint8_t slot, dongle_output_profile_t profile,
+    bool raw_valid, bool test_act, const uint8_t raw_ds[64],
+    const uint8_t rep[DONGLE_USB_GAMEPAD_REPORT_SIZE], uint8_t tx_cnt,
+    dongle_dualsense_poll_rate_t ds_poll, uint8_t out[64])
 {
-    if (profile == DONGLE_PROFILE_DUALSENSE && raw_ds_valid[slot] &&
-        !test_active[slot]) {
-        memcpy(out, raw_ds_reports[slot], 64U);
+    if (profile == DONGLE_PROFILE_DUALSENSE && raw_valid && !test_act) {
+        memcpy(out, raw_ds, 64U);
         return 64U;
     }
-    const size_t len =
-        dongle_output_encode(profile, reports[slot], tx_counter[slot], out);
+    const size_t len = dongle_output_encode(profile, rep, tx_cnt, out);
     if (profile == DONGLE_PROFILE_DUALSENSE && len == 64U) {
         put_le32(&out[12], ds_pkt_seq[slot]++);
         put_le32(&out[28], ds_sensor_ts[slot]);
-        ds_sensor_ts[slot] +=
-            ds_sensor_ts_step(dongle_usb_profile_dualsense_poll_rate());
+        ds_sensor_ts[slot] += ds_sensor_ts_step(ds_poll);
         out[54] = 0x08U;
     }
     return len;
+}
+
+static DONGLE_TCM_CODE size_t encode_gamepad_report(
+    uint8_t slot, dongle_output_profile_t profile, uint8_t out[64])
+{
+    return encode_gamepad_report_snapshot(
+        slot, profile, raw_ds_valid[slot], test_active[slot],
+        raw_ds_reports[slot], reports[slot], tx_counter[slot],
+        dongle_usb_profile_dualsense_poll_rate(), out);
 }
 
 static uint8_t active_gamepad_count(void)
@@ -503,6 +512,8 @@ static DONGLE_TCM_CODE void gamepad_task(void *argument)
         const dongle_dualsense_poll_rate_t ds_poll =
             dongle_usb_profile_dualsense_poll_rate();
         const uint8_t gamepad_count = active_gamepad_count();
+        const bool is_configured = configured;
+        const bool is_dedicated = out_ep_dedicated;
         if (reset_pending) {
             for (uint8_t i = 0; i < DONGLE_USB_GAMEPAD_COUNT; ++i) {
                 memcpy(reports[i], neutral_report, sizeof(neutral_report));
@@ -527,67 +538,91 @@ static DONGLE_TCM_CODE void gamepad_task(void *argument)
                 pending[i] = true;
                 test_active[i] = false;
             }
-            const bool idle_due = idle_rate[i] != 0U &&
-                (TickType_t)(now - last_sent[i]) >=
-                    pdMS_TO_TICKS((uint32_t)idle_rate[i] * 4U);
-            if (!configured) {
-                continue;
-            }
-            if (out_ep_dedicated) {
-                /* Dedicated FIFO F1 (EP 0x02): keep OUT read permanently armed
-                 * independently of IN FIFO F0 (EP 0x81). */
-                if (!rx_busy[0]) {
-                    rx_busy[0] = true;
-                    if (usbd_ep_start_read(gamepad_bus, dongle_usb_profile_gamepad_out_ep(0U),
+        }
+        taskEXIT_CRITICAL();
+
+        if (is_configured) {
+            for (uint8_t i = 0; i < gamepad_count; ++i) {
+                if (is_dedicated) {
+                    /* Dedicated FIFO F1 (EP 0x02): keep OUT read permanently armed
+                     * independently of IN FIFO F0 (EP 0x81). */
+                    bool arm_rx0 = false;
+                    taskENTER_CRITICAL();
+                    if (!rx_busy[0]) {
+                        rx_busy[0] = true;
+                        arm_rx0 = true;
+                    }
+                    taskEXIT_CRITICAL();
+                    if (arm_rx0 &&
+                        usbd_ep_start_read(gamepad_bus, dongle_usb_profile_gamepad_out_ep(0U),
                                            rx_buffer[0], sizeof(rx_buffer[0])) != 0) {
                         rx_busy[0] = false;
                     }
-                }
-                if (busy[0]) {
-                    continue;
-                }
-                if (profile == DONGLE_PROFILE_SWITCH) {
-                    if (switch_reply_pending[0]) {
-                        memcpy(tx_buffer[0], switch_reply_buf[0], sizeof(tx_buffer[0]));
-                        busy[0] = true;
-                        if (usbd_ep_start_write(gamepad_bus, GAMEPAD_FIRST_EP,
-                                                tx_buffer[0], sizeof(tx_buffer[0])) == 0) {
-                            switch_reply_pending[0] = false;
-                            ++submitted[0];
-                            ++tx_counter[0];
-                            last_sent[0] = now;
-                        } else {
-                            busy[0] = false;
+                    if (busy[0]) {
+                        continue;
+                    }
+                    if (profile == DONGLE_PROFILE_SWITCH) {
+                        bool send_sw_reply = false;
+                        taskENTER_CRITICAL();
+                        if (!busy[0] && switch_reply_pending[0]) {
+                            memcpy(tx_buffer[0], switch_reply_buf[0], sizeof(tx_buffer[0]));
+                            busy[0] = true;
+                            send_sw_reply = true;
                         }
-                        continue;
-                    }
-                    if (!switch_streaming[0]) {
-                        continue;
-                    }
-                }
-            } else {
-                /* Shared BL616 FIFO: never overlap IN write and OUT read on same ep_idx. */
-                if (busy[i] || rx_busy[i]) {
-                    continue;
-                }
-                const bool has_shared_out = profile != DONGLE_PROFILE_GENERIC &&
-                                            dongle_usb_profile_gamepad_out_ep(i) != 0U;
-                if (profile == DONGLE_PROFILE_SWITCH) {
-                    if (switch_reply_pending[i]) {
-                        memcpy(tx_buffer[i], switch_reply_buf[i], sizeof(tx_buffer[i]));
-                        busy[i] = true;
-                        if (usbd_ep_start_write(gamepad_bus, (uint8_t)(GAMEPAD_FIRST_EP + i),
-                                                tx_buffer[i], sizeof(tx_buffer[i])) == 0) {
-                            switch_reply_pending[i] = false;
-                            ++submitted[i];
-                            ++tx_counter[i];
-                            last_sent[i] = now;
-                        } else {
-                            busy[i] = false;
+                        taskEXIT_CRITICAL();
+                        if (send_sw_reply) {
+                            if (usbd_ep_start_write(gamepad_bus, GAMEPAD_FIRST_EP,
+                                                    tx_buffer[0], sizeof(tx_buffer[0])) == 0) {
+                                switch_reply_pending[0] = false;
+                                ++submitted[0];
+                                ++tx_counter[0];
+                                last_sent[0] = now;
+                            } else {
+                                busy[0] = false;
+                            }
+                            continue;
                         }
+                        if (!switch_streaming[0]) {
+                            continue;
+                        }
+                    }
+                } else {
+                    /* Shared BL616 FIFO: never overlap IN write and OUT read on same ep_idx. */
+                    if (busy[i] || rx_busy[i]) {
                         continue;
                     }
-                    if (has_shared_out && (!switch_streaming[i] || out_fifo_bytes(i) > 0U)) {
+                    const bool has_shared_out = profile != DONGLE_PROFILE_GENERIC &&
+                                                dongle_usb_profile_gamepad_out_ep(i) != 0U;
+                    if (profile == DONGLE_PROFILE_SWITCH) {
+                        bool send_sw_reply = false;
+                        taskENTER_CRITICAL();
+                        if (!busy[i] && !rx_busy[i] && switch_reply_pending[i]) {
+                            memcpy(tx_buffer[i], switch_reply_buf[i], sizeof(tx_buffer[i]));
+                            busy[i] = true;
+                            send_sw_reply = true;
+                        }
+                        taskEXIT_CRITICAL();
+                        if (send_sw_reply) {
+                            if (usbd_ep_start_write(gamepad_bus, (uint8_t)(GAMEPAD_FIRST_EP + i),
+                                                    tx_buffer[i], sizeof(tx_buffer[i])) == 0) {
+                                switch_reply_pending[i] = false;
+                                ++submitted[i];
+                                ++tx_counter[i];
+                                last_sent[i] = now;
+                            } else {
+                                busy[i] = false;
+                            }
+                            continue;
+                        }
+                        if (has_shared_out && (!switch_streaming[i] || out_fifo_bytes(i) > 0U)) {
+                            rx_busy[i] = true;
+                            if (usbd_ep_start_read(gamepad_bus, dongle_usb_profile_gamepad_out_ep(i),
+                                                   rx_buffer[i], sizeof(rx_buffer[i])) != 0) {
+                                rx_busy[i] = false;
+                            }
+                            continue;
+                        }
+                    } else if (has_shared_out && out_fifo_bytes(i) > 0U) {
                         rx_busy[i] = true;
                         if (usbd_ep_start_read(gamepad_bus, dongle_usb_profile_gamepad_out_ep(i),
                                                rx_buffer[i], sizeof(rx_buffer[i])) != 0) {
@@ -595,57 +630,77 @@ static DONGLE_TCM_CODE void gamepad_task(void *argument)
                         }
                         continue;
                     }
-                } else if (has_shared_out && out_fifo_bytes(i) > 0U) {
-                    rx_busy[i] = true;
-                    if (usbd_ep_start_read(gamepad_bus, dongle_usb_profile_gamepad_out_ep(i),
-                                           rx_buffer[i], sizeof(rx_buffer[i])) != 0) {
-                        rx_busy[i] = false;
+                    if (has_shared_out && !fifo_is_empty(i)) {
+                        continue;
                     }
-                    continue;
                 }
-                if (has_shared_out && !fifo_is_empty(i)) {
-                    continue;
+
+                bool ds_periodic_due = false;
+                if (profile == DONGLE_PROFILE_DUALSENSE) {
+                    const bool ds_pace_ready = !ds_first_sent[i] ||
+                        (TickType_t)(now - last_sent[i]) >=
+                            ds_poll_min_gap_ticks(ds_poll, ds_poll_phase[i]);
+                    if (!ds_pace_ready) {
+                        continue;
+                    }
+                    ds_periodic_due = ds_poll != DONGLE_DS_POLL_250HZ ||
+                        !raw_ds_valid[i] ||
+                        (TickType_t)(now - last_sent[i]) >= pdMS_TO_TICKS(12U);
                 }
-            }
-            bool ds_periodic_due = false;
-            if (profile == DONGLE_PROFILE_DUALSENSE) {
-                const bool ds_pace_ready = !ds_first_sent[i] ||
+
+                uint8_t rep_snap[DONGLE_USB_GAMEPAD_REPORT_SIZE];
+                uint8_t raw_snap[64];
+                bool raw_valid = false;
+                bool test_act = false;
+                bool should_send = false;
+                uint8_t tx_cnt = 0U;
+                taskENTER_CRITICAL();
+                const bool idle_due = idle_rate[i] != 0U &&
                     (TickType_t)(now - last_sent[i]) >=
-                        ds_poll_min_gap_ticks(ds_poll, ds_poll_phase[i]);
-                if (!ds_pace_ready) {
+                        pdMS_TO_TICKS((uint32_t)idle_rate[i] * 4U);
+                if (!busy[i] && configured && (pending[i] || idle_due || ds_periodic_due)) {
+                    memcpy(rep_snap, reports[i], sizeof(rep_snap));
+                    raw_valid = raw_ds_valid[i];
+                    if (raw_valid) {
+                        memcpy(raw_snap, raw_ds_reports[i], sizeof(raw_snap));
+                    }
+                    test_act = test_active[i];
+                    tx_cnt = tx_counter[i];
+                    busy[i] = true;
+                    should_send = true;
+                }
+                taskEXIT_CRITICAL();
+                if (!should_send) {
                     continue;
                 }
-                ds_periodic_due = ds_poll != DONGLE_DS_POLL_250HZ ||
-                    !raw_ds_valid[i] ||
-                    (TickType_t)(now - last_sent[i]) >= pdMS_TO_TICKS(12U);
-            }
-            if (!pending[i] && !idle_due && !ds_periodic_due) {
-                continue;
-            }
-            const size_t report_len = encode_gamepad_report(i, profile, tx_buffer[i]);
-            if (report_len == 0U) {
-                continue;
-            }
-            busy[i] = true;
-            if (usbd_ep_start_write(gamepad_bus, (uint8_t)(GAMEPAD_FIRST_EP + i),
-                                     tx_buffer[i], (uint32_t)report_len) == 0) {
-                pending[i] = false;
-                ++submitted[i];
-                ++tx_counter[i];
-                last_sent[i] = now;
-                ds_first_sent[i] = true;
-                ds_poll_phase[i] = (profile == DONGLE_PROFILE_DUALSENSE &&
-                                    ds_poll == DONGLE_DS_POLL_750HZ)
-                    ? (uint8_t)((ds_poll_phase[i] + 1U) % 3U)
-                    : 0U;
-            } else {
-                busy[i] = false;
+                const size_t report_len = encode_gamepad_report_snapshot(
+                    i, profile, raw_valid, test_act, raw_snap, rep_snap,
+                    tx_cnt, ds_poll, tx_buffer[i]);
+                if (report_len == 0U) {
+                    busy[i] = false;
+                    continue;
+                }
+                if (usbd_ep_start_write(gamepad_bus, (uint8_t)(GAMEPAD_FIRST_EP + i),
+                                         tx_buffer[i], (uint32_t)report_len) == 0) {
+                    taskENTER_CRITICAL();
+                    pending[i] = false;
+                    taskEXIT_CRITICAL();
+                    ++submitted[i];
+                    ++tx_counter[i];
+                    last_sent[i] = now;
+                    ds_first_sent[i] = true;
+                    ds_poll_phase[i] = (profile == DONGLE_PROFILE_DUALSENSE &&
+                                        ds_poll == DONGLE_DS_POLL_750HZ)
+                        ? (uint8_t)((ds_poll_phase[i] + 1U) % 3U)
+                        : 0U;
+                } else {
+                    busy[i] = false;
+                }
             }
         }
         const uint32_t delay_ms =
             (profile == DONGLE_PROFILE_DUALSENSE &&
              ds_poll != DONGLE_DS_POLL_250HZ) ? 1U : 4U;
-        taskEXIT_CRITICAL();
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms));
     }
 }

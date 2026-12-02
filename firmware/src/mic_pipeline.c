@@ -75,7 +75,9 @@ static atomic_bool sco_cb_seen;
 static atomic_bool sco_debug_pending;
 static atomic_uint_fast8_t sco_debug_remaining = 4U;
 static atomic_uint_fast32_t sco_cb_count;
+#ifdef DONGLE_MIC_VERBOSE_LOG
 static sco_debug_snapshot_t sco_debug_snap;
+#endif
 
 static sco_slot_t sco_ring[SCO_RING_CAPACITY];
 static atomic_uint_fast8_t sco_ring_head;
@@ -107,7 +109,7 @@ static const uint8_t * volatile sco_hw_rx_buf[2];
 static volatile uint32_t sco_hw_tx_len;
 static volatile uint32_t sco_hw_rx_len;
 static volatile uint8_t sco_hw_last_idx;
-static volatile uint8_t sco_tx_h2_seq;
+static atomic_uint_fast8_t sco_tx_h2_seq;
 
 static DONGLE_TCM_CODE void fill_sco_tx_silence(uint8_t *tx_ptr, uint32_t tx_len, bool is_msbc)
 {
@@ -119,8 +121,8 @@ static DONGLE_TCM_CODE void fill_sco_tx_silence(uint8_t *tx_ptr, uint32_t tx_len
     memset(tx_ptr, 0, tx_len);
     if (is_msbc && tx_len >= 6U) {
         /* H2 header + silent mSBC header so HF remote receives valid framing. */
-        const uint8_t seq = sco_tx_h2_seq;
-        sco_tx_h2_seq = (uint8_t)(seq + 1U);
+        const uint8_t seq = (uint8_t)atomic_fetch_add_explicit(
+            &sco_tx_h2_seq, 1U, memory_order_relaxed);
         tx_ptr[0] = 0x01U;
         tx_ptr[1] = h2_seq[seq & 3U];
         tx_ptr[2] = OI_mSBC_SYNCWORD;
@@ -561,18 +563,29 @@ static void mic_dec_task(void *unused)
         if (atomic_load_explicit(&sco_hw_active, memory_order_acquire)) {
             const uint32_t trcntl = *(volatile const uint32_t *)BT_E_SCOTRCNTL0_ADDR;
             const uint8_t cpu_idx = (uint8_t)(((trcntl >> 31U) & 1U) ^ 1U);
-            if (cpu_idx != sco_hw_last_idx) {
+            const uint8_t *rx_ptr = NULL;
+            uint8_t *tx_ptr = NULL;
+            uint32_t rx_len = 0U;
+            uint32_t tx_len = 0U;
+            bool idx_changed = false;
+            taskENTER_CRITICAL();
+            if (atomic_load_explicit(&sco_hw_active, memory_order_relaxed) &&
+                cpu_idx != sco_hw_last_idx) {
                 sco_hw_last_idx = cpu_idx;
+                rx_ptr = (const uint8_t *)sco_hw_rx_buf[cpu_idx];
+                tx_ptr = (uint8_t *)sco_hw_tx_buf[cpu_idx];
+                rx_len = sco_hw_rx_len;
+                tx_len = sco_hw_tx_len;
+                idx_changed = true;
+            }
+            taskEXIT_CRITICAL();
+            if (idx_changed) {
 #ifdef DONGLE_MIC_VERBOSE_LOG
                 const uint32_t poll_seq = (uint32_t)atomic_fetch_add_explicit(
                     &sco_cb_count, 1U, memory_order_relaxed) + 1U;
 #else
                 (void)atomic_fetch_add_explicit(&sco_cb_count, 1U, memory_order_relaxed);
 #endif
-                const uint8_t *rx_ptr = (const uint8_t *)sco_hw_rx_buf[cpu_idx];
-                uint8_t *tx_ptr = (uint8_t *)sco_hw_tx_buf[cpu_idx];
-                const uint32_t rx_len = sco_hw_rx_len;
-                const uint32_t tx_len = sco_hw_tx_len;
                 const bool is_msbc = atomic_load_explicit(&hfp_codec_msbc_state, memory_order_relaxed);
                 if (rx_ptr != NULL && rx_len > 0U && rx_len <= SCO_SLOT_MAX_BYTES) {
                     uint8_t rx_copy[SCO_SLOT_MAX_BYTES];
@@ -674,7 +687,7 @@ void dongle_mic_pipeline_init(uint8_t saved_source)
     sco_hw_tx_len = 0U;
     sco_hw_rx_len = 0U;
     sco_hw_last_idx = 0U;
-    sco_tx_h2_seq = 0U;
+    atomic_store_explicit(&sco_tx_h2_seq, 0U, memory_order_relaxed);
 #ifdef DONGLE_MIC_VERBOSE_LOG
     sco_rx_nonzero_logs = 0U;
     opus_ok_logs = 0U;

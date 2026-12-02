@@ -1,0 +1,134 @@
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import bumble_stress_test as bst
+
+
+class BumbleStressTestUnitTests(unittest.TestCase):
+    def test_compute_radio_deltas_handles_32bit_wrap(self):
+        before = {
+            "usb_bytes": 0xFFFFFF00,
+            "bluetooth_bytes": 1000,
+            "underflows": 2,
+            "overflows": 0,
+            "audio_errors": 1,
+        }
+        after = {
+            "usb_bytes": 0x00000100,
+            "bluetooth_bytes": 5000,
+            "underflows": 2,
+            "overflows": 3,
+            "audio_errors": 1,
+        }
+        deltas = bst.compute_radio_deltas(before, after)
+        self.assertEqual(deltas["usb_bytes"], 0x200)
+        self.assertEqual(deltas["bluetooth_bytes"], 4000)
+        self.assertEqual(deltas["underflows"], 0)
+        self.assertEqual(deltas["overflows"], 3)
+        self.assertEqual(deltas["audio_errors"], 0)
+
+    def test_evaluate_audio_metrics_pass_and_failures(self):
+        good_deltas = {
+            "usb_bytes": 1411200,
+            "bluetooth_bytes": 1400000,
+            "underflows": 0,
+            "overflows": 0,
+            "audio_errors": 0,
+        }
+        good_ax = {
+            "sessions": [{"packets": 1200, "seq_gaps": 0, "codec_errors": 0, "avg_kbps": 606.0}],
+        }
+        self.assertEqual(bst.evaluate_audio_metrics(good_deltas, 1411200, good_ax), [])
+
+        bad_deltas = {
+            "usb_bytes": 1000,
+            "bluetooth_bytes": 500,
+            "underflows": 1,
+            "overflows": 4,
+            "audio_errors": 2,
+        }
+        bad_ax = {
+            "sessions": [{"packets": 100, "seq_gaps": 3, "codec_errors": 1}],
+        }
+        failures = bst.evaluate_audio_metrics(bad_deltas, 1411200, bad_ax)
+        self.assertEqual(len(failures), 7)
+        self.assertTrue(any("overflows=4" in f for f in failures))
+        self.assertTrue(any("seq_gaps=3" in f for f in failures))
+
+    def test_evaluate_controller_metrics(self):
+        self.assertEqual(
+            bst.evaluate_controller_metrics({"tx_packets": 1000, "tx_errors": 0, "actual_hz": 495.0}, target_hz=500.0),
+            [],
+        )
+        failures = bst.evaluate_controller_metrics({"tx_packets": 500, "tx_errors": 2, "actual_hz": 300.0}, target_hz=500.0)
+        self.assertEqual(len(failures), 2)
+        self.assertTrue(any("tx_errors=2" in f for f in failures))
+        self.assertTrue(any("300.0 Hz" in f for f in failures))
+
+        missing = bst.evaluate_controller_metrics(None, target_hz=250.0)
+        self.assertEqual(missing, ["UB500 summary missing"])
+
+    def test_scan_uart_anomalies(self):
+        clean_log = "[RADIO] ready\n[AUDIO] stream started\n"
+        self.assertEqual(bst.scan_uart_anomalies(clean_log), [])
+
+        dirty_log = "[RADIO] ok\nGuru Meditation Error: Core 0 panic'ed\nassertion failed at foo.c:10\n"
+        hits = bst.scan_uart_anomalies(dirty_log)
+        self.assertEqual(len(hits), 2)
+
+    def test_resolve_scenarios(self):
+        self.assertEqual(bst.resolve_scenarios("reliability", None), list(bst.RELIABILITY_SCENARIOS))
+        self.assertEqual(bst.resolve_scenarios("stress", None), list(bst.STRESS_SCENARIOS))
+        self.assertEqual(bst.resolve_scenarios("all", None), list(bst.ALL_SCENARIOS))
+        self.assertEqual(
+            bst.resolve_scenarios("all", ["rel_audio_cycle", "stress_coex_soak", "rel_audio_cycle"]),
+            ["rel_audio_cycle", "stress_coex_soak"],
+        )
+        with self.assertRaises(ValueError):
+            bst.resolve_scenarios("all", ["nonexistent_scenario"])
+
+    def test_build_sine_tone_pcm(self):
+        pcm = bst.build_sine_tone_pcm(seconds=0.5, rate=44100, amplitude=8000)
+        self.assertEqual(len(pcm), 22050 * 4)
+
+    def test_parse_args_defaults(self):
+        args = bst.parse_args(["--suite", "stress", "--cycles", "2", "--soak-duration", "45"])
+        self.assertEqual(args.suite, "stress")
+        self.assertEqual(args.cycles, 2)
+        self.assertEqual(args.soak_duration, 45)
+        self.assertEqual(args.ax210_transport, "usb:8087:0032")
+        self.assertEqual(args.ub500_transport, "usb:2357:0604")
+        self.assertEqual(args.ready_timeout, 45.0)
+        self.assertEqual(args.connect_timeout, 30.0)
+        self.assertFalse(args.remove_audio_first)
+        self.assertEqual(args.soak_poll_rate, "250hz")
+
+        args_override = bst.parse_args(
+            ["--ready-timeout", "60", "--connect-timeout", "20", "--remove-audio-first", "--soak-poll-rate", "500hz"]
+        )
+        self.assertEqual(args_override.ready_timeout, 60.0)
+        self.assertEqual(args_override.connect_timeout, 20.0)
+        self.assertTrue(args_override.remove_audio_first)
+        self.assertEqual(args_override.soak_poll_rate, "500hz")
+
+    def test_bumble_process_fails_fast_on_early_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = bst.BumbleProcess(
+                [sys.executable, "-c", "import sys; print('boom'); sys.exit(1)"],
+                Path(tmp) / "report.json",
+                "TestProc",
+            )
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                proc.start(ready_timeout=10.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

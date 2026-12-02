@@ -113,17 +113,28 @@ static void apply_device_identity(uint8_t profile)
     uint16_t vid = 0xffffU;
     uint16_t pid = 0xffffU;
     uint16_t bcd = 0x0104U;
+    uint8_t iserial = 3U;
     if (profile == DONGLE_PROFILE_XINPUT) { vid = 0x045eU; pid = 0x028eU; }
     if (profile == DONGLE_PROFILE_PS4) { vid = 0x054cU; pid = 0x09ccU; }
     if (profile == DONGLE_PROFILE_SWITCH) { vid = 0x057eU; pid = 0x2009U; }
-    if (profile == DONGLE_PROFILE_DUALSENSE) { vid = 0x054cU; pid = 0x0ce6U; bcd = 0x0100U; }
+    if (profile == DONGLE_PROFILE_DUALSENSE) {
+        vid = 0x054cU;
+        pid = 0x0ce6U;
+        if (dongle_usb_profile_has_dualsense_audio()) {
+            bcd = 0x0100U;
+            iserial = 0U;
+        } else {
+            bcd = 0x0101U;
+            iserial = 3U;
+        }
+    }
     device_descriptor[8] = (uint8_t)(vid & 0xffU);
     device_descriptor[9] = (uint8_t)(vid >> 8U);
     device_descriptor[10] = (uint8_t)(pid & 0xffU);
     device_descriptor[11] = (uint8_t)(pid >> 8U);
     device_descriptor[12] = (uint8_t)(bcd & 0xffU);
     device_descriptor[13] = (uint8_t)(bcd >> 8U);
-    device_descriptor[16] = (profile == DONGLE_PROFILE_DUALSENSE) ? 0U : 3U;
+    device_descriptor[16] = iserial;
 }
 
 static uint8_t dualsense_ep_interval(bool hs, uint8_t poll_rate)

@@ -122,6 +122,9 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
             if (ldac_mtu < 679) {
                 ldac_mtu = 679;
             }
+            if (ldac_mtu > (int)(sizeof(enc_state->u.ldac.stream_buf) - 13U)) {
+                ldac_mtu = (int)(sizeof(enc_state->u.ldac.stream_buf) - 13U);
+            }
             /* channel_mode 0x01 = LDACBT_CHANNEL_MODE_STEREO */
             if (ldacBT_init_handle_encode(enc_state->u.ldac.handle,
                                           ldac_mtu,
@@ -264,20 +267,25 @@ int dongle_a2dp_encoder_encode(const int16_t *pcm_s16,
                 return -1;
             }
             size_t total_sbc = 0U;
+            uint8_t encoded_frames = 0U;
             for (uint8_t i = 0U; i < nframes; ++i) {
                 SBC_ENC_PARAMS *p = &enc_state->u.sbc.params;
+                if (total_sbc + p->u16PacketLength > sizeof(enc_state->u.sbc.frames_buf)) {
+                    break;
+                }
                 p->ps16PcmBuffer = (SINT16 *)&pcm_s16[(size_t)i * 256U];
                 p->pu8Packet = &enc_state->u.sbc.frames_buf[total_sbc];
                 SBC_Encoder(p);
                 total_sbc += p->u16PacketLength;
-                if (total_sbc + p->u16PacketLength > sizeof(enc_state->u.sbc.frames_buf)) {
-                    break;
-                }
+                ++encoded_frames;
+            }
+            if (encoded_frames == 0U) {
+                return -1;
             }
             const size_t n = dongle_a2dp_packetize_sbc(
                 out_pdu, out_capacity, enc_state->rtp_seq++, enc_state->rtp_timestamp,
-                A2DP_ENCODER_SSRC, nframes, enc_state->u.sbc.frames_buf, total_sbc);
-            enc_state->rtp_timestamp += (uint32_t)num_frames;
+                A2DP_ENCODER_SSRC, encoded_frames, enc_state->u.sbc.frames_buf, total_sbc);
+            enc_state->rtp_timestamp += (uint32_t)encoded_frames * 128U;
             if (n == 0U) return -1;
             *out_len = n;
             return 0;

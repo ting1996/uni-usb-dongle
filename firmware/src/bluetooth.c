@@ -235,14 +235,9 @@ static bool is_host_addr_blocked(const uint8_t addr[6])
     if (!blocklist_ref || !addr) {
         return false;
     }
-    bool blocked = false;
-    if (catalog_lock != NULL &&
-        xSemaphoreTake(catalog_lock, pdMS_TO_TICKS(200U)) == pdTRUE) {
-        blocked = dongle_blocklist_contains(blocklist_ref, addr);
-        xSemaphoreGive(catalog_lock);
-    } else {
-        blocked = dongle_blocklist_contains(blocklist_ref, addr);
-    }
+    taskENTER_CRITICAL();
+    const bool blocked = dongle_blocklist_contains(blocklist_ref, addr);
+    taskEXIT_CRITICAL();
     return blocked;
 }
 
@@ -1653,7 +1648,14 @@ static void radio_task(void *unused)
                         hfp_ag_reset_state();
                     }
                 }
-                if (p && p->conn) bt_conn_disconnect(p->conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                struct bt_conn *disc_conn = NULL;
+                taskENTER_CRITICAL();
+                if (p && p->conn) disc_conn = bt_conn_ref(p->conn);
+                taskEXIT_CRITICAL();
+                if (disc_conn) {
+                    bt_conn_disconnect(disc_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                    bt_conn_unref(disc_conn);
+                }
             } else start_connection(&op);
         }
         for (unsigned i = 0; i < PEERS; ++i) {
@@ -2321,7 +2323,16 @@ void dongle_bluetooth_audio_metrics(uint8_t out[12])
 }
 int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
 {
-    if (!a2dp_media_open || !a2dp_media_chan.chan.conn || pdu == NULL || len == 0U) {
+    if (pdu == NULL || len == 0U) {
+        return -ENOTCONN;
+    }
+    struct bt_conn *conn = NULL;
+    taskENTER_CRITICAL();
+    if (a2dp_media_open && a2dp_media_chan.chan.conn != NULL) {
+        conn = bt_conn_ref(a2dp_media_chan.chan.conn);
+    }
+    taskEXIT_CRITICAL();
+    if (!conn) {
         return -ENOTCONN;
     }
     if (media_capture_armed && len <= sizeof(media_capture)) {
@@ -2331,7 +2342,9 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
         media_capture_armed = false;
         taskEXIT_CRITICAL();
     }
-    return a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
+    const int err = a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
+    bt_conn_unref(conn);
+    return err;
 }
 void dongle_bluetooth_set_audio_codec(uint8_t codec)
 {
@@ -2507,20 +2520,24 @@ int dongle_bluetooth_send_dualsense_audio_report(
         return -EINVAL;
     }
     struct bt_l2cap_chan *ch = NULL;
+    struct bt_conn *conn = NULL;
     taskENTER_CRITICAL();
     for (unsigned i = 0U; i < PEERS; ++i) {
         if (!peers[i].role && peers[i].slot == slot && peers[i].conn != NULL &&
             peers[i].authenticated && peers[i].interrupt_open &&
             peers[i].interrupt.chan.conn != NULL) {
             ch = &peers[i].interrupt.chan;
+            conn = bt_conn_ref(peers[i].conn);
             break;
         }
     }
     taskEXIT_CRITICAL();
-    if (!ch) {
+    if (!ch || !conn) {
         return -ENOTCONN;
     }
-    return ds_send_l2cap_report(ch, 0xA2U, report, 547U);
+    const int err = ds_send_l2cap_report(ch, 0xA2U, report, 547U);
+    bt_conn_unref(conn);
+    return err;
 }
 bool dongle_bluetooth_dualsense_headset_plugged(uint8_t slot)
 {

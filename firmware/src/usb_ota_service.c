@@ -44,6 +44,7 @@
 #define USB_OTA_TASK_PRIORITY (tskIDLE_PRIORITY + 2U)
 
 extern int bl_sys_reset_por(void);
+extern void dongle_log_runtime_stats(void);
 
 typedef enum {
     FRAME_READ_IDLE,
@@ -64,18 +65,24 @@ typedef struct {
     TickType_t last_activity;
 } ota_session_t;
 
+#ifndef CONFIG_USB_OTA_BULK
+#define CONFIG_USB_OTA_BULK 0
+#endif
+
 static ota_session_t session;
 bool dongle_usb_ota_active(void) { return session.handle != NULL; }
 
+#if CONFIG_USB_OTA_BULK
 static StreamBufferHandle_t usb_rx_stream;
 static StaticStreamBuffer_t usb_rx_stream_storage;
 static uint8_t usb_rx_stream_data[USB_OTA_RX_STREAM_SIZE];
+#endif
 static SemaphoreHandle_t usb_tx_complete;
 static StaticSemaphore_t usb_tx_complete_storage;
 static TaskHandle_t usb_ota_task_handle;
-static TaskHandle_t app_task_handle;
 static bool ota_tasks_suspended;
 static SemaphoreHandle_t device_catalog_mutex;
+static StaticSemaphore_t device_catalog_mutex_storage;
 static dongle_device_catalog_t *device_catalog;
 static dongle_settings_store_t *device_settings_store;
 static dongle_prefs_t saved_prefs;
@@ -135,8 +142,10 @@ static bool save_blocklist(void)
     return ef_set_env_blob("dongle-blocklist", blob, sizeof(blob)) == EF_NO_ERR;
 }
 
+#if CONFIG_USB_OTA_BULK
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX
     uint8_t usb_rx_buffer[USB_OTA_RX_BUFFER_SIZE];
+#endif
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX
     uint8_t usb_tx_buffer[DONGLE_USB_OTA_HEADER_SIZE +
                           DONGLE_USB_OTA_MAX_PAYLOAD_SIZE];
@@ -295,6 +304,7 @@ static void write_u32_le(uint8_t *buffer, uint32_t value)
     buffer[3] = (uint8_t)(value >> 24U);
 }
 
+#if CONFIG_USB_OTA_BULK
 static bool usb_read_byte(uint32_t timeout_ms, uint8_t *byte)
 {
     return xStreamBufferReceive(usb_rx_stream, byte, 1U,
@@ -303,10 +313,14 @@ static bool usb_read_byte(uint32_t timeout_ms, uint8_t *byte)
 
 static bool usb_read_exact(uint8_t *buffer, size_t size, uint32_t timeout_ms)
 {
-    for (size_t i = 0; i < size; ++i) {
-        if (!usb_read_byte(timeout_ms, &buffer[i])) {
+    size_t got = 0U;
+    while (got < size) {
+        const size_t n = xStreamBufferReceive(
+            usb_rx_stream, &buffer[got], size - got, pdMS_TO_TICKS(timeout_ms));
+        if (n == 0U) {
             return false;
         }
+        got += n;
     }
     return true;
 }
@@ -354,6 +368,7 @@ static frame_read_result_t read_frame(
                ? FRAME_READ_VALID
                : FRAME_READ_INVALID;
 }
+#endif
 
 static uint32_t packet_checksum(const uint8_t *packet)
 {
@@ -526,11 +541,6 @@ static void suspend_other_tasks_for_ota(void)
         return;
     }
     ota_tasks_suspended = true;
-    if (app_task_handle != NULL &&
-        app_task_handle != usb_ota_task_handle &&
-        eTaskGetState(app_task_handle) != eSuspended) {
-        vTaskSuspend(app_task_handle);
-    }
     dongle_bluetooth_set_ota_suspended(true);
     dongle_usb_audio_set_ota_suspended(true);
     dongle_usb_gamepad_set_ota_suspended(true);
@@ -562,21 +572,16 @@ static void resume_other_tasks_after_ota(void)
     dongle_usb_gamepad_set_ota_suspended(false);
     dongle_usb_audio_set_ota_suspended(false);
     dongle_bluetooth_set_ota_suspended(false);
-    if (app_task_handle != NULL &&
-        app_task_handle != usb_ota_task_handle &&
-        eTaskGetState(app_task_handle) == eSuspended) {
-        vTaskResume(app_task_handle);
-    }
 }
 
-static void abort_session(ota_session_t *session)
+static void abort_session(ota_session_t *s)
 {
-    if (session->handle != NULL) {
-        if (ota_abort(session->handle) != 0) {
+    if (s->handle != NULL) {
+        if (ota_abort(s->handle) != 0) {
             LOG_E("USB OTA abort failed\r\n");
         }
     }
-    memset(session, 0, sizeof(*session));
+    memset(s, 0, sizeof(*s));
     set_ota_indicator(false);
     resume_other_tasks_after_ota();
 }
@@ -604,12 +609,12 @@ static bool package_header_is_valid(
 }
 
 static dongle_usb_ota_status_t begin_update(
-    ota_session_t *session,
+    ota_session_t *s,
     const dongle_usb_ota_frame_t *frame,
     uint32_t checksum)
 {
-    if (session->handle != NULL) {
-        return frame->sequence == 0U && checksum == session->begin_checksum
+    if (s->handle != NULL) {
+        return frame->sequence == 0U && checksum == s->begin_checksum
                    ? DONGLE_USB_OTA_STATUS_OK
                    : DONGLE_USB_OTA_STATUS_BUSY;
     }
@@ -641,87 +646,87 @@ static dongle_usb_ota_status_t begin_update(
         return DONGLE_USB_OTA_STATUS_INVALID_IMAGE;
     }
 
-    session->handle = handle;
-    session->over_hid = response_over_hid;
-    session->image_size = image_size;
-    session->expected_offset = USB_OTA_HEADER_SIZE;
-    session->begin_checksum = checksum;
-    session->last_activity = xTaskGetTickCount();
+    s->handle = handle;
+    s->over_hid = response_over_hid;
+    s->image_size = image_size;
+    s->expected_offset = USB_OTA_HEADER_SIZE;
+    s->begin_checksum = checksum;
+    s->last_activity = xTaskGetTickCount();
     set_ota_indicator(true);
     return DONGLE_USB_OTA_STATUS_OK;
 }
 
 static dongle_usb_ota_status_t write_data(
-    ota_session_t *session,
+    ota_session_t *s,
     const dongle_usb_ota_frame_t *frame,
     uint32_t checksum)
 {
-    if (session->handle == NULL) {
+    if (s->handle == NULL) {
         return DONGLE_USB_OTA_STATUS_INVALID_COMMAND;
     }
     if (frame->payload_size == 0U) {
         return DONGLE_USB_OTA_STATUS_INVALID_FRAME;
     }
 
-    if (frame->sequence == session->last_data_offset &&
-        frame->payload_size == session->last_data_size &&
-        checksum == session->last_data_checksum &&
-        frame->sequence + frame->payload_size == session->expected_offset) {
-        session->last_activity = xTaskGetTickCount();
+    if (frame->sequence == s->last_data_offset &&
+        frame->payload_size == s->last_data_size &&
+        checksum == s->last_data_checksum &&
+        frame->sequence + frame->payload_size == s->expected_offset) {
+        s->last_activity = xTaskGetTickCount();
         return DONGLE_USB_OTA_STATUS_OK;
     }
-    if (frame->sequence != session->expected_offset ||
-        frame->sequence > session->image_size ||
-        frame->payload_size > session->image_size - frame->sequence) {
+    if (frame->sequence != s->expected_offset ||
+        frame->sequence > s->image_size ||
+        frame->payload_size > s->image_size - frame->sequence) {
         return DONGLE_USB_OTA_STATUS_BAD_OFFSET;
     }
 
-    if (ota_update(session->handle, (uint8_t *)frame->payload,
+    if (ota_update(s->handle, (uint8_t *)frame->payload,
                    frame->payload_size) != 0) {
-        abort_session(session);
+        abort_session(s);
         return DONGLE_USB_OTA_STATUS_UPDATE_FAILED;
     }
 
-    session->last_data_offset = frame->sequence;
-    session->last_data_size = frame->payload_size;
-    session->last_data_checksum = checksum;
-    session->expected_offset += frame->payload_size;
-    session->last_activity = xTaskGetTickCount();
+    s->last_data_offset = frame->sequence;
+    s->last_data_size = frame->payload_size;
+    s->last_data_checksum = checksum;
+    s->expected_offset += frame->payload_size;
+    s->last_activity = xTaskGetTickCount();
     return DONGLE_USB_OTA_STATUS_OK;
 }
 
 static void finish_update(
-    ota_session_t *session,
+    ota_session_t *s,
     const dongle_usb_ota_frame_t *frame)
 {
-    if (session->handle == NULL) {
+    if (s->handle == NULL) {
         (void)send_response(frame, DONGLE_USB_OTA_STATUS_INVALID_COMMAND, 0U);
         return;
     }
     if (frame->payload_size != 0U ||
-        frame->sequence != session->image_size ||
-        session->expected_offset != session->image_size) {
+        frame->sequence != s->image_size ||
+        s->expected_offset != s->image_size) {
         (void)send_response(frame, DONGLE_USB_OTA_STATUS_INCOMPLETE,
-                            session->expected_offset);
+                            s->expected_offset);
         return;
     }
 
-    ota_handle_t handle = session->handle;
+    ota_handle_t handle = s->handle;
     if (ota_finish(handle, 1U, 0U) != 0) {
-        session->handle = NULL;
+        s->handle = NULL;
         if (ota_abort(handle) != 0) {
             LOG_E("USB OTA finish abort failed\r\n");
         }
-        memset(session, 0, sizeof(*session));
+        memset(s, 0, sizeof(*s));
         set_ota_indicator(false);
         resume_other_tasks_after_ota();
         (void)send_response(frame, DONGLE_USB_OTA_STATUS_UPDATE_FAILED, 0U);
         return;
     }
 
-    const uint32_t completed_size = session->image_size;
-    session->handle = NULL;
-    memset(session, 0, sizeof(*session));
+    const uint32_t completed_size = s->image_size;
+    s->handle = NULL;
+    memset(s, 0, sizeof(*s));
     set_ota_indicator(false);
     if (!send_response(frame, DONGLE_USB_OTA_STATUS_OK, completed_size)) {
         LOG_E("USB OTA completion response write failed\r\n");
@@ -748,12 +753,22 @@ static void finish_update(
 static void usb_ota_task(void *argument)
 {
     (void)argument;
-    uint8_t packet[USB_OTA_PACKET_CAPACITY];
+    static uint8_t packet[USB_OTA_PACKET_CAPACITY];
+#if CONFIG_USB_OTA_BULK
     uint8_t sync_match = 0U;
+#endif
     dongle_usb_ota_frame_t frame;
+    TickType_t last_stats_log = 0;
 
     for (;;) {
         if (session.handle == NULL) {
+            const TickType_t now = xTaskGetTickCount();
+            if (!dongle_usb_audio_is_streaming() &&
+                ((last_stats_log == 0 && now >= pdMS_TO_TICKS(5000U)) ||
+                 (last_stats_log != 0 && (TickType_t)(now - last_stats_log) >= pdMS_TO_TICKS(15000U)))) {
+                last_stats_log = now;
+                dongle_log_runtime_stats();
+            }
             (void)dongle_usb_profile_set_connected_devices(
                 dongle_bluetooth_connected_devices());
         }
@@ -764,14 +779,15 @@ static void usb_ota_task(void *argument)
                        pdMS_TO_TICKS(300U)) {
                 vTaskDelay(pdMS_TO_TICKS(1U));
             }
-            dongle_usb_profile_activate();
             (void)usbd_deinitialize(USB_OTA_BUS_ID);
             usb_configured = false;
             usb_rx_armed = false;
+            dongle_usb_profile_activate();
             vTaskDelay(pdMS_TO_TICKS(250U));
             const int attach_err = attach_usb_stack(false);
             dongle_usb_profile_complete(attach_err == 0);
         }
+#if CONFIG_USB_OTA_BULK
         if (usb_rx_overflow) {
             usb_rx_overflow = false;
             usb_rx_armed = false;
@@ -789,7 +805,7 @@ static void usb_ota_task(void *argument)
             (void)xStreamBufferReset(usb_rx_stream);
             sync_match = 0U;
         }
-        if (false && usb_configured && !usb_rx_armed) { /* Audio profile uses HID management only. */
+        if (usb_configured && !usb_rx_armed) {
             if (usbd_ep_start_read(USB_OTA_BUS_ID, USB_OTA_OUT_EP,
                                    usb_rx_buffer,
                                    sizeof(usb_rx_buffer)) == 0) {
@@ -800,6 +816,11 @@ static void usb_ota_task(void *argument)
                 continue;
             }
         }
+#else
+        if (!usb_configured && session.handle != NULL) {
+            abort_session(&session);
+        }
+#endif
 
         const size_t hid_size = dongle_usb_hid_take(packet, sizeof(packet));
         frame_read_result_t result;
@@ -808,8 +829,13 @@ static void usb_ota_task(void *argument)
             result = dongle_usb_ota_decode(packet, hid_size, &frame) ==
                 DONGLE_USB_OTA_PROTOCOL_OK ? FRAME_READ_VALID : FRAME_READ_INVALID;
         } else {
+#if CONFIG_USB_OTA_BULK
             response_over_hid = false;
             result = read_frame(&sync_match, packet, &frame);
+#else
+            vTaskDelay(pdMS_TO_TICKS(USB_OTA_IDLE_POLL_MS));
+            result = FRAME_READ_IDLE;
+#endif
         }
         if (result == FRAME_READ_IDLE) {
             if (session.handle != NULL &&
@@ -1053,14 +1079,18 @@ static void usb_ota_task(void *argument)
                 continue;
             }
             const dongle_device_blocklist_t before_bl = device_blocklist;
+            taskENTER_CRITICAL();
             const dongle_blocklist_result_t bl_res =
                 dongle_blocklist_add(&device_blocklist, frame.payload);
+            taskEXIT_CRITICAL();
             uint8_t status_out = DONGLE_USB_OTA_STATUS_OK;
             if (bl_res == DONGLE_BLOCKLIST_FULL) {
                 status_out = DONGLE_USB_OTA_STATUS_UPDATE_FAILED;
             } else if (bl_res == DONGLE_BLOCKLIST_OK) {
                 if (!save_blocklist()) {
+                    taskENTER_CRITICAL();
                     device_blocklist = before_bl;
+                    taskEXIT_CRITICAL();
                     status_out = DONGLE_USB_OTA_STATUS_STORAGE_ERROR;
                 }
             }
@@ -1127,15 +1157,19 @@ static void usb_ota_task(void *argument)
                 continue;
             }
             const dongle_device_blocklist_t before_bl = device_blocklist;
+            taskENTER_CRITICAL();
             const dongle_blocklist_result_t bl_res =
                 dongle_blocklist_remove(&device_blocklist, frame.payload);
+            taskEXIT_CRITICAL();
             uint8_t status_out = DONGLE_USB_OTA_STATUS_OK;
             if (bl_res == DONGLE_BLOCKLIST_NOT_FOUND) {
                 status_out = DONGLE_USB_OTA_STATUS_NOT_FOUND;
             } else if (bl_res != DONGLE_BLOCKLIST_OK) {
                 status_out = DONGLE_USB_OTA_STATUS_INVALID_FRAME;
             } else if (!save_blocklist()) {
+                taskENTER_CRITICAL();
                 device_blocklist = before_bl;
+                taskEXIT_CRITICAL();
                 status_out = DONGLE_USB_OTA_STATUS_STORAGE_ERROR;
             }
             const uint8_t count = device_blocklist.count <= DONGLE_BLOCKLIST_MAX_ENTRIES
@@ -1217,20 +1251,24 @@ BaseType_t dongle_usb_ota_service_start(
         return pdFAIL;
     }
 
-    app_task_handle = xTaskGetCurrentTaskHandle();
-
-    device_catalog_mutex = xSemaphoreCreateMutex();
+    device_catalog_mutex = xSemaphoreCreateMutexStatic(&device_catalog_mutex_storage);
     if (device_catalog_mutex == NULL) {
         return pdFAIL;
     }
     device_catalog = catalog;
     device_settings_store = settings_store;
 
+#if CONFIG_USB_OTA_BULK
     usb_rx_stream = xStreamBufferCreateStatic(
         sizeof(usb_rx_stream_data), 1U, usb_rx_stream_data,
         &usb_rx_stream_storage);
+#endif
     usb_tx_complete = xSemaphoreCreateBinaryStatic(&usb_tx_complete_storage);
-    if (usb_rx_stream == NULL || usb_tx_complete == NULL) {
+    if (
+#if CONFIG_USB_OTA_BULK
+        usb_rx_stream == NULL ||
+#endif
+        usb_tx_complete == NULL) {
         vSemaphoreDelete(device_catalog_mutex);
         device_catalog_mutex = NULL;
         device_catalog = NULL;
@@ -1251,8 +1289,6 @@ BaseType_t dongle_usb_ota_service_start(
     LOG_I("Bluetooth startup result: %d\r\n", radio_error);
     dongle_mic_pipeline_init(saved_prefs.mic_source);
     if (attach_usb_stack(true) != 0) {
-        vSemaphoreDelete(device_catalog_mutex);
-        device_catalog_mutex = NULL;
         device_catalog = NULL;
         device_settings_store = NULL;
         return pdFAIL;
@@ -1263,8 +1299,6 @@ BaseType_t dongle_usb_ota_service_start(
     if (xTaskCreate(usb_ota_task, "usb_ota", USB_OTA_TASK_STACK_WORDS, NULL,
                     USB_OTA_TASK_PRIORITY, &usb_ota_task_handle) != pdPASS) {
         usbd_deinitialize(USB_OTA_BUS_ID);
-        vSemaphoreDelete(device_catalog_mutex);
-        device_catalog_mutex = NULL;
         device_catalog = NULL;
         device_settings_store = NULL;
         return pdFAIL;

@@ -216,6 +216,7 @@ def _find_windows_wave_device(is_input, vid=None, pid=None):
     tags = _dongle_vid_pid_tags(vid, pid)
 
     count = get_num()
+    matches = []
     fallback = None
     for index in range(count):
         caps = caps_cls()
@@ -234,14 +235,29 @@ def _find_windows_wave_device(is_input, vid=None, pid=None):
             ) == 0:
                 iface_lower = iface_buf.value.lower()
                 if any(tag in iface_lower for tag in tags):
-                    return index, caps.szPname
+                    matches.append((index, caps.szPname, caps.wChannels))
         if fallback is None and (
             "Bluetooth Gamepads" in caps.szPname
             or "Uni USB Dongle" in caps.szPname
+            or "Uni Dongle Bluetoo" in caps.szPname
             or "DualSense Wireless Controller" in caps.szPname
         ):
             fallback = (index, caps.szPname)
 
+    if matches:
+        for idx, pname, ch in matches:
+            if (not is_input and ch == 2) and (
+                "Uni Dongle Bluetoo" in pname or "Bluetooth Gamepads" in pname
+            ):
+                return idx, pname
+        non_ds = [
+            (idx, pname)
+            for idx, pname, _ in matches
+            if "DualSense Wireless" not in pname
+        ]
+        if non_ds:
+            return non_ds[0]
+        return matches[0][0], matches[0][1]
     if fallback is not None:
         return fallback
     kind = "waveIn mic" if is_input else "waveOut audio"
