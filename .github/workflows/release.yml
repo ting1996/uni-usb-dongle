@@ -86,10 +86,20 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
+          NOTES_FILE="docs/releases/${TAG}.md"
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            if [ -f "${NOTES_FILE}" ]; then
+              gh release edit "${TAG}" --title "${TAG}" --notes-file "${NOTES_FILE}"
+            fi
             gh release upload "${TAG}" dist/firmware/* --clobber
           else
-            gh release create "${TAG}" dist/firmware/* \
-              --title "${TAG}" \
-              --generate-notes
+            if [ -f "${NOTES_FILE}" ]; then
+              gh release create "${TAG}" dist/firmware/* \
+                --title "${TAG}" \
+                --notes-file "${NOTES_FILE}"
+            else
+              gh release create "${TAG}" dist/firmware/* \
+                --title "${TAG}" \
+                --generate-notes
+            fi
           fi
