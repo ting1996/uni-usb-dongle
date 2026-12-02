@@ -81,6 +81,19 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         hits = bst.scan_uart_anomalies(dirty_log)
         self.assertEqual(len(hits), 3)
 
+    def test_parse_uart_heap_stats_and_evaluate_stability(self):
+        stable_log = "[STATS] heap free=76116 min_ever=74000 up_s=5\n[STATS] heap free=76000 min_ever=73800 up_s=65\n"
+        samples = bst.parse_uart_heap_stats(stable_log)
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(samples[0], {"free": 76116, "min_ever": 74000, "up_s": 5})
+        self.assertEqual(bst.evaluate_heap_stability(samples), [])
+
+        leak_log = "[STATS] heap free=76000 min_ever=75000\n[STATS] heap free=72000 min_ever=72000\n"
+        leak_samples = bst.parse_uart_heap_stats(leak_log)
+        failures = bst.evaluate_heap_stability(leak_samples)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("4000 bytes", failures[0])
+
     def test_resolve_scenarios(self):
         self.assertEqual(bst.resolve_scenarios("reliability", None), list(bst.RELIABILITY_SCENARIOS))
         self.assertEqual(bst.resolve_scenarios("edge", None), list(bst.EDGE_SCENARIOS))
@@ -101,6 +114,10 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         self.assertIn("edge_ytmusic_long_ldac_soak", bst.EDGE_SCENARIOS)
         self.assertIn("edge_ytmusic_track_skip_cycles", bst.EDGE_SCENARIOS)
         self.assertIn("edge_ytmusic_rf_jitter_backpressure", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_tx_queue_stall_drop", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_idle_reconnect_leak", bst.EDGE_SCENARIOS)
+        self.assertIn("stress_rapid_reconnect_heap_leak", bst.STRESS_SCENARIOS)
+        self.assertIn("stress_overnight_soak", bst.STRESS_SCENARIOS)
 
     def test_parse_args_defaults(self):
         args = bst.parse_args(["--suite", "stress", "--cycles", "2", "--soak-duration", "45"])

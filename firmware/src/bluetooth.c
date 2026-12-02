@@ -57,6 +57,7 @@ typedef struct {
     /* Central-role acquisition: 0 done, 1 first request due, 2 first request
      * in flight, 3 retry due after authentication, 4 retry in flight. */
     uint8_t role_stage;
+    uint8_t retry_backoff_exp;
     TickType_t role_deadline;
     TickType_t retry_at;
     TickType_t audio_poll_at;
@@ -513,6 +514,7 @@ int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
     struct bt_conn *conn = NULL;
     uint16_t cid = 0U;
     uint16_t mtu = 0U;
+    bool tx_full = false;
     taskENTER_CRITICAL();
     if (chan && chan->conn && chan->conn->state == BT_CONN_CONNECTED) {
         conn = bt_conn_ref(chan->conn);
@@ -520,11 +522,21 @@ int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
             const struct bt_l2cap_br_chan *br = (const struct bt_l2cap_br_chan *)chan;
             cid = br->tx.cid;
             mtu = br->tx.mtu;
+            /* SDK conn->tx_queue has depth 20 and blocks with portMAX_DELAY when full.
+             * Fail fast with -ENOBUFS before it can block audio_task or deadlock teardown. */
+            if (conn->tx_queue._queue.hdl == NULL ||
+                k_queue_get_cnt(&conn->tx_queue._queue) >= 16) {
+                tx_full = true;
+            }
         }
     }
     taskEXIT_CRITICAL();
     if (!conn) {
         return -ENOTCONN;
+    }
+    if (tx_full) {
+        bt_conn_unref(conn);
+        return -ENOBUFS;
     }
     if (conn->type == BT_CONN_TYPE_BR) {
         if (buf->len > mtu) {
@@ -849,6 +861,19 @@ static struct bt_sdp_attribute hid_host_attrs[] = {
 };
 static struct bt_sdp_record hid_host_record = BT_SDP_RECORD(hid_host_attrs);
 
+static uint32_t next_retry_delay_ms(peer_t *p)
+{
+    const uint8_t exp = p->retry_backoff_exp < 3U ? p->retry_backoff_exp : 3U;
+    uint32_t delay_ms = 10000U << exp;
+    if (delay_ms > 60000U) {
+        delay_ms = 60000U;
+    }
+    if (p->retry_backoff_exp < 3U) {
+        ++p->retry_backoff_exp;
+    }
+    return delay_ms;
+}
+
 static void connected(struct bt_conn *conn, uint8_t err)
 {
     if (conn->type == BT_CONN_TYPE_SCO) {
@@ -862,8 +887,13 @@ static void connected(struct bt_conn *conn, uint8_t err)
     peer_t *p = peer_address(info.br.dst);
     restore_page_scan = true;
     bool outgoing = p && p->connecting;
-    if (p) { p->connecting = false; p->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(10000); }
+    if (p) {
+        p->connecting = false;
+        p->retry_at = xTaskGetTickCount() +
+            pdMS_TO_TICKS(err ? next_retry_delay_ms(p) : 10000U);
+    }
     if (err) { last_error = err; if (p) { if (p->role) audio_failure(1, err); if (p->conn) bt_conn_unref(p->conn); p->conn = NULL; } return; }
+    if (p) { p->retry_backoff_exp = 0U; }
     if (is_host_addr_blocked(host_addr)) {
         if (p) { p->saved = false; p->reconnect = false; }
         bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
@@ -942,6 +972,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
     p->control_open = p->interrupt_open = p->profile_pending = p->opening = false;
     p->audio_connected = p->audio_start_requested = false;
     p->role_stage = 0;
+    p->retry_backoff_exp = 0U;
     if (!p->role && p->slot < 2) {
         ds_out_last_len[p->slot] = 0;
         dongle_mic_pipeline_set_ds_connected(dongle_bluetooth_connected());
@@ -1161,6 +1192,12 @@ static int a2dp_open_media_cb(void *user)
     }
     if (a2dp_media_lock != NULL) {
         (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+    }
+    if (a2dp_media_chan.chan.conn != NULL) {
+        if (a2dp_media_lock != NULL) {
+            xSemaphoreGive(a2dp_media_lock);
+        }
+        return -EBUSY;
     }
     memset(&a2dp_media_chan, 0, sizeof(a2dp_media_chan));
     a2dp_media_chan.chan.ops = &a2dp_media_ops;
@@ -1405,7 +1442,7 @@ static struct avrcp_callback avrcp_callbacks = {
 };
 #endif
 static void enabled(int err) { last_error = err ? (uint8_t)-err : 0; ready = !err; xSemaphoreGive(ready_signal); }
-static void start_connection(operation_t *op)
+static void start_connection(operation_t *op, bool is_retry)
 {
     last_error = 0;
     bool is_audio = op->command == 0x19;
@@ -1434,9 +1471,11 @@ static void start_connection(operation_t *op)
     }
     bool saved = p->saved && p->role == is_audio && !memcmp(p->address.val, address.val, 6);
     uint8_t slot = saved ? p->slot : 0xff;
+    uint8_t backoff_exp = is_retry ? p->retry_backoff_exp : 0U;
     memset(p, 0, sizeof(*p)); p->address = address;
     p->role = op->command == 0x19; p->slot = 0xff; p->outgoing = true;
     p->saved = saved; p->slot = slot; p->reconnect = true;
+    p->retry_backoff_exp = backoff_exp;
     p->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
     setup_channels(p);
     p->connecting = true;
@@ -1451,6 +1490,7 @@ static void start_connection(operation_t *op)
      * reference; never store or unref the borrowed return value here. */
     if (!connection) {
         p->connecting = false; restore_page_scan = true;
+        p->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(next_retry_delay_ms(p));
         last_error = ECONNREFUSED; if (is_audio) audio_failure(1, ECONNREFUSED);
     }
 }
@@ -1746,7 +1786,7 @@ static void radio_task(void *unused)
                     bt_conn_disconnect(disc_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
                     bt_conn_unref(disc_conn);
                 }
-            } else start_connection(&op);
+            } else start_connection(&op, false);
         }
         for (unsigned i = 0; i < PEERS; ++i) {
             peer_t *p = &peers[i];
@@ -2252,7 +2292,10 @@ static void radio_task(void *unused)
                     a2dp_sig_chan.chan.ops = &a2dp_sig_ops;
                     a2dp_sig_chan.rx.mtu = 672U;
                     int err = bt_l2cap_chan_connect(connection, &a2dp_sig_chan.chan, 0x0019U);
-                    if (err) audio_failure(3, err);
+                    if (err) {
+                        p->opening = false;
+                        audio_failure(3, err);
+                    }
                 }
             } else if (p->outgoing && !p->control_open && !p->control.chan.conn) {
                 int err = bt_l2cap_chan_connect(connection, &p->control.chan, 0x11);
@@ -2290,7 +2333,7 @@ static void radio_task(void *unused)
             operation_t retry = {.command = p->role ? 0x19 : 0x14};
             address_out(retry.address, &p->address);
             printf("[RADIO] reconnect role=%u\r\n", p->role);
-            start_connection(&retry);
+            start_connection(&retry, true);
             break;
         }
     }
@@ -2438,11 +2481,11 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
         media_capture_armed = false;
         taskEXIT_CRITICAL();
     }
-    const int err = a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
-    bt_conn_unref(conn);
     if (a2dp_media_lock != NULL) {
         xSemaphoreGive(a2dp_media_lock);
     }
+    const int err = a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
+    bt_conn_unref(conn);
     return err;
 }
 void dongle_bluetooth_set_audio_codec(uint8_t codec)

@@ -86,6 +86,7 @@ UART_FATAL_PATTERNS = (
     re.compile(r"\bpanic\b", re.IGNORECASE),
     re.compile(r"\bWDT\s+reset\b", re.IGNORECASE),
 )
+UART_HEAP_RE = re.compile(r"\[STATS\]\s+heap\s+free=(\d+)\s+min_ever=(\d+)(?:\s+up_s=(\d+))?")
 
 RELIABILITY_SCENARIOS = (
     "rel_audio_cycle",
@@ -104,11 +105,15 @@ EDGE_SCENARIOS = (
     "edge_ytmusic_long_ldac_soak",
     "edge_ytmusic_track_skip_cycles",
     "edge_ytmusic_rf_jitter_backpressure",
+    "edge_tx_queue_stall_drop",
+    "edge_idle_reconnect_leak",
 )
 STRESS_SCENARIOS = (
     "stress_coex_soak",
     "stress_poll_sweep",
     "stress_coex_750hz_burst",
+    "stress_rapid_reconnect_heap_leak",
+    "stress_overnight_soak",
 )
 ALL_SCENARIOS = RELIABILITY_SCENARIOS + EDGE_SCENARIOS + STRESS_SCENARIOS
 
@@ -218,6 +223,37 @@ def scan_uart_anomalies(uart_text: str) -> list[str]:
                 hits.append(line.strip())
                 break
     return hits
+
+
+def parse_uart_heap_stats(uart_text: str) -> list[dict[str, int]]:
+    """Extract [STATS] heap free/min_ever/up_s samples from captured UART logs."""
+    samples: list[dict[str, int]] = []
+    for line in uart_text.splitlines():
+        m = UART_HEAP_RE.search(line)
+        if m:
+            entry = {"free": int(m.group(1)), "min_ever": int(m.group(2))}
+            if m.group(3) is not None:
+                entry["up_s"] = int(m.group(3))
+            samples.append(entry)
+    return samples
+
+
+def evaluate_heap_stability(
+    samples: list[dict[str, int]],
+    max_drop_bytes: int = 256,
+) -> list[str]:
+    """Verify FreeRTOS heap free bytes do not leak monotonically across samples."""
+    if len(samples) < 2:
+        return []
+    first_free = samples[0]["free"]
+    last_free = samples[-1]["free"]
+    drop = first_free - last_free
+    if drop > max_drop_bytes:
+        return [
+            f"heap leak suspected: free dropped by {drop} bytes "
+            f"(first={first_free}, last={last_free}, min_ever={samples[-1]['min_ever']})"
+        ]
+    return []
 
 
 def resolve_scenarios(suite: str, selected: list[str] | None) -> list[str]:
@@ -1456,6 +1492,274 @@ class HardwareTestRunner:
         finally:
             ax210.stop()
 
+    def scenario_edge_tx_queue_stall_drop(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_tx_queue_stall_drop (200ms RF stall + abrupt ACL drop + 500Hz coex recovery)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=186)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=12.0,
+            timeout=60.0,
+            tag="tx_stall1",
+            abrupt_disconnect_after=4.0,
+            rx_jitter_ms=200.0,
+            rx_jitter_every=0.6,
+        )
+        ub500 = self._start_ub500(rate=500.0, duration=30.0, timeout=110.0, tag="tx_stall")
+        failures: list[str] = []
+        ax210_rec: BumbleProcess | None = None
+        try:
+            self._pair_audio_and_wait(ax210)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=187)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="coex connected before tx_queue stall",
+                procs=[ax210, ub500],
+            )
+            time.sleep(2.5)
+            _ = play_music_on_dongle(6.0, rate=48000)
+            ax_report_1 = ax210.wait_and_read_report(timeout=20.0)
+
+            # Verify USB HID management is immediately responsive (no AB-BA deadlock).
+            st_after_kill = read_radio_state_retry(self.args.device)
+            with HidPort(self.args.device) as port:
+                _ = read_profile_state(port, sequence=188)
+
+            ax210_rec = self._start_ax210("ldac,aac,sbc", "all", duration=10.0, timeout=50.0, tag="tx_stall2")
+            self._pair_audio_and_wait(ax210_rec)
+            before_rec = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(5.0, rate=48000)
+            exp_rec = int(round(5.0 * 44100)) * 4
+            after_rec = read_radio_state_retry(self.args.device)
+            rec_deltas = compute_radio_deltas(before_rec, after_rec)
+            disconnect_targets(self.args.device, [ax210_rec.bd_addr or "", ub500.bd_addr or ""])
+            ax_report_2 = ax210_rec.wait_and_read_report(timeout=20.0)
+            ub_report = ub500.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(rec_deltas, exp_rec, ax_report_2, self.thresholds))
+            failures.extend(evaluate_controller_metrics(ub_report, 500.0, self.thresholds))
+            return failures, {
+                "state_after_kill": st_after_kill,
+                "ax210_drop": ax_report_1,
+                "rec_deltas": rec_deltas,
+                "ax210_recover": ax_report_2,
+                "ub500": ub_report,
+            }
+        finally:
+            ax210.stop()
+            if ax210_rec is not None:
+                ax210_rec.stop()
+            ub500.stop()
+
+    def scenario_edge_idle_reconnect_leak(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_idle_reconnect_leak (45s powered-off peer reconnect cycles + recovery)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=190)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=8.0,
+            timeout=45.0,
+            tag="idle_rec1",
+            abrupt_disconnect_after=2.5,
+        )
+        ub500 = self._start_ub500(rate=500.0, duration=5.0, timeout=45.0, tag="idle_rec1")
+        failures: list[str] = []
+        ax210_rec: BumbleProcess | None = None
+        ub500_rec: BumbleProcess | None = None
+        try:
+            self._pair_audio_and_wait(ax210)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=191)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="initial save of AX210 + UB500",
+                procs=[ax210, ub500],
+            )
+            time.sleep(2.5)
+            # Trigger A2DP START so AX210 abrupt_disconnect_after fires, and wait for both peers to exit cleanly.
+            _ = play_tone_on_dongle(4.0, rate=48000)
+            _ = ax210.wait_and_read_report(timeout=20.0)
+            _ = ub500.wait_and_read_report(timeout=20.0)
+            wait_for_radio_condition(
+                self.args.device,
+                lambda s: not bool(s.get("audio_connected")) and int(s.get("controllers", 0)) == 0,
+                timeout=20.0,
+                desc="peers dropped before idle reconnect window",
+            )
+            uart_marker = self.uart.mark() if self.uart else 0
+            for step in range(9):
+                time.sleep(5.0)
+                st = read_radio_state_retry(self.args.device)
+                if not st.get("ready"):
+                    failures.append(f"radio not ready during idle reconnect step {step}")
+            idle_heap_samples: list[dict[str, int]] = []
+            if self.uart is not None:
+                idle_uart = self.uart.read_since(uart_marker)
+                idle_heap_samples = parse_uart_heap_stats(idle_uart)
+                failures.extend(evaluate_heap_stability(idle_heap_samples))
+
+            ax210_rec = self._start_ax210("ldac,aac,sbc", "all", duration=10.0, timeout=45.0, tag="idle_rec2")
+            ub500_rec = self._start_ub500(rate=500.0, duration=10.0, timeout=45.0, tag="idle_rec2")
+            self._pair_audio_and_wait(ax210_rec)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500_rec.bd_addr or "", seq=192)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="recovery after idle reconnect window",
+                procs=[ax210_rec, ub500_rec],
+            )
+            time.sleep(2.5)
+            before = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(5.0, rate=48000)
+            exp = int(round(5.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210_rec.bd_addr or "", ub500_rec.bd_addr or ""])
+            ax_report = ax210_rec.wait_and_read_report(timeout=20.0)
+            ub_report = ub500_rec.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, exp, ax_report, self.thresholds))
+            failures.extend(evaluate_controller_metrics(ub_report, 500.0, self.thresholds))
+            return failures, {
+                "idle_heap_samples": idle_heap_samples,
+                "deltas": deltas,
+                "ax210": ax_report,
+                "ub500": ub_report,
+            }
+        finally:
+            ax210.stop()
+            ub500.stop()
+            if ax210_rec is not None:
+                ax210_rec.stop()
+            if ub500_rec is not None:
+                ub500_rec.stop()
+
+    def scenario_stress_rapid_reconnect_heap_leak(self) -> tuple[list[str], dict[str, Any]]:
+        cycles = max(5, int(self.args.cycles))
+        print(f"[STRESS] stress_rapid_reconnect_heap_leak ({cycles} coex connect/stream/disconnect cycles)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        failures: list[str] = []
+        cycle_reports: list[dict[str, Any]] = []
+        uart_marker = self.uart.mark() if self.uart else 0
+        for idx in range(cycles):
+            codec_mode = "ldac" if (idx % 2 == 0) else "aac"
+            set_live_codec(self.args.device, codec_mode, seq=195 + idx)
+            ax210 = self._start_ax210(codec_mode, "44100", duration=8.0, timeout=45.0, tag=f"leak_{idx}")
+            ub500 = self._start_ub500(rate=500.0, duration=8.0, timeout=45.0, tag=f"leak_{idx}")
+            try:
+                self._pair_audio_and_wait(ax210)
+                send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=210 + idx)
+                self._wait_with_proc_logs(
+                    lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                    timeout=self.args.connect_timeout,
+                    desc=f"rapid coex cycle {idx + 1}/{cycles} ({codec_mode})",
+                    procs=[ax210, ub500],
+                )
+                time.sleep(3.5)
+                before = read_radio_state_retry(self.args.device)
+                exp = play_tone_on_dongle(4.0)
+                after = read_radio_state_retry(self.args.device)
+                deltas = compute_radio_deltas(before, after)
+                disconnect_targets(self.args.device, [ax210.bd_addr or "", ub500.bd_addr or ""])
+                ax_rep = ax210.wait_and_read_report(timeout=20.0)
+                ub_rep = ub500.wait_and_read_report(timeout=20.0)
+                f = evaluate_audio_metrics(
+                    deltas,
+                    exp,
+                    ax_rep,
+                    ScenarioThresholds(min_usb_audio_ratio=0.80, min_bt_audio_ratio=0.75),
+                )
+                f.extend(evaluate_controller_metrics(ub_rep, 500.0, self.thresholds))
+                cycle_reports.append({"cycle": idx + 1, "codec": codec_mode, "deltas": deltas, "failures": f})
+                if f:
+                    failures.extend([f"cycle {idx + 1} ({codec_mode}): {item}" for item in f])
+                self._ensure_clean_idle()
+            finally:
+                ax210.stop()
+                ub500.stop()
+        heap_samples: list[dict[str, int]] = []
+        if self.uart is not None:
+            heap_samples = parse_uart_heap_stats(self.uart.read_since(uart_marker))
+            failures.extend(evaluate_heap_stability(heap_samples))
+        return failures, {"cycles": cycle_reports, "heap_samples": heap_samples}
+
+    def scenario_stress_overnight_soak(self) -> tuple[list[str], dict[str, Any]]:
+        duration_s = max(20.0, float(self.args.soak_duration))
+        print(f"[STRESS] stress_overnight_soak ({duration_s:.0f}s broadband music + 500Hz coex + 1Hz HID poll + pause/resume)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=230)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=duration_s + 15.0,
+            timeout=duration_s + 90.0,
+            tag="overnight",
+            send_delay_report=True,
+        )
+        ub500 = self._start_ub500(rate=500.0, duration=duration_s + 15.0, timeout=duration_s + 90.0, tag="overnight")
+        failures: list[str] = []
+        samples: list[dict[str, Any]] = []
+        uart_marker = self.uart.mark() if self.uart else 0
+        try:
+            self._pair_audio_and_wait(ax210)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=231)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="overnight soak coex connected",
+                procs=[ax210, ub500],
+            )
+            time.sleep(2.0)
+            before = read_radio_state_retry(self.args.device)
+            half_s = duration_s / 2.0
+
+            def _on_poll(elapsed_s: float, _pcm_bytes: int) -> None:
+                try:
+                    with HidPort(self.args.device) as port:
+                        st = radio_state(port)
+                        _ = read_audio_metrics(port)
+                        _ = read_dualsense_metrics(port, slot=0, sequence=232)
+                        _ = read_profile_state(port, sequence=233)
+                    d = compute_radio_deltas(before, st)
+                    samples.append({"elapsed_s": round(elapsed_s, 1), **d})
+                except Exception as exc:
+                    failures.append(f"HID poll error at t={elapsed_s:.1f}s: {exc}")
+
+            _ = play_music_on_dongle(half_s, on_progress=_on_poll, progress_interval=2.0, rate=48000)
+            time.sleep(1.0)  # Pause/resume transition mid-soak
+            _ = play_music_on_dongle(duration_s - half_s, on_progress=_on_poll, progress_interval=2.0, rate=48000)
+            expected_bytes = int(round(duration_s * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or "", ub500.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            ub_report = ub500.wait_and_read_report(timeout=20.0)
+            failures.extend(
+                evaluate_audio_metrics(
+                    deltas,
+                    expected_bytes,
+                    ax_report,
+                    ScenarioThresholds(min_usb_audio_ratio=0.92, min_bt_audio_ratio=0.85),
+                )
+            )
+            failures.extend(evaluate_controller_metrics(ub_report, 500.0, self.thresholds))
+            heap_samples: list[dict[str, int]] = []
+            if self.uart is not None:
+                heap_samples = parse_uart_heap_stats(self.uart.read_since(uart_marker))
+                failures.extend(evaluate_heap_stability(heap_samples))
+            return failures, {
+                "deltas": deltas,
+                "expected_pcm_bytes": expected_bytes,
+                "samples": samples,
+                "heap_samples": heap_samples,
+                "ax210": ax_report,
+                "ub500": ub_report,
+            }
+        finally:
+            ax210.stop()
+            ub500.stop()
+
     def run(self, scenarios: list[str]) -> list[ScenarioResult]:
         if self.args.uart_port:
             uart_log = Path(self.args.uart_log) if self.args.uart_log else None
@@ -1509,6 +1813,9 @@ class HardwareTestRunner:
                     if anomalies:
                         failures.append(f"UART fatal log(s): {anomalies[:3]}")
                         metrics["uart_anomalies"] = anomalies
+                    heap_samples = parse_uart_heap_stats(uart_chunk)
+                    if heap_samples and "heap_samples" not in metrics:
+                        metrics["heap_samples"] = heap_samples
 
                 elapsed = round(time.monotonic() - t0, 2)
                 passed = len(failures) == 0

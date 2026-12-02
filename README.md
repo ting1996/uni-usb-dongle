@@ -2,7 +2,7 @@
 
 Bluetooth-to-USB bridge for game controllers and audio headsets on a Bouffalo BL616 SoC (Ai-Thinker M62-12F-Kit).
 
-![Version 2.0.1](https://img.shields.io/badge/version-2.0.1-blue)
+![Version 2.0.2](https://img.shields.io/badge/version-2.0.2-blue)
 [![CI](https://github.com/ting1996/uni-usb-dongle/actions/workflows/ci.yml/badge.svg)](https://github.com/ting1996/uni-usb-dongle/actions/workflows/ci.yml)
 [![WebHID Control Center](https://img.shields.io/badge/WebHID-Control%20Center-8a2be2)](https://ting1996.github.io/uni-usb-dongle/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)

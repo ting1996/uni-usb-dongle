@@ -128,9 +128,10 @@ void dongle_log_runtime_stats(void)
     if (free_now < min_free_seen) {
         min_free_seen = free_now;
     }
-    printf("[STATS] heap free=%u min_ever=%u\r\n",
+    printf("[STATS] heap free=%u min_ever=%u up_s=%lu\r\n",
            (unsigned)free_now,
-           (unsigned)min_free_seen);
+           (unsigned)min_free_seen,
+           (unsigned long)(bflb_mtimer_get_time_us() / 1000000ULL));
 #if (configUSE_TRACE_FACILITY == 1) && (configGENERATE_RUN_TIME_STATS == 1)
     static char stats_buf[1024];
     vTaskList(stats_buf);

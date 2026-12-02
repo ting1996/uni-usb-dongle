@@ -32,18 +32,17 @@ uint32_t dongle_runtime_stats_ticks(void);
 #define configTIMER_QUEUE_LENGTH                20U
 #define configTIMER_TASK_STACK_DEPTH            1024U
 #define configUSE_POSIX_ERRNO                   1
+#define configCHECK_FOR_STACK_OVERFLOW          2
 #ifdef CONFIG_DONGLE_DEBUG_STATS
 #define configUSE_TRACE_FACILITY                1
 #define configUSE_STATS_FORMATTING_FUNCTIONS    1
 #define configGENERATE_RUN_TIME_STATS           1
 #define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() do {} while (0)
 #define portGET_RUN_TIME_COUNTER_VALUE()        dongle_runtime_stats_ticks()
-#define configCHECK_FOR_STACK_OVERFLOW          2
 #else
 #define configUSE_TRACE_FACILITY                0
 #define configUSE_STATS_FORMATTING_FUNCTIONS    0
 #define configGENERATE_RUN_TIME_STATS           0
-#define configCHECK_FOR_STACK_OVERFLOW          0
 #endif
 #define configUSE_MALLOC_FAILED_HOOK            1
 #define configUSE_PORT_OPTIMISED_TASK_SELECTION 1

@@ -20,7 +20,7 @@
 
 #define GAMEPAD_FIRST_EP 0x81U
 #define GAMEPAD_FIRST_OUT_EP 0x01U
-#define GAMEPAD_TASK_STACK_WORDS 512U
+#define GAMEPAD_TASK_STACK_WORDS 768U
 #define GAMEPAD_TEST_MS 500U
 
 extern void dongle_bluetooth_local_address(uint8_t out[6]);
@@ -347,7 +347,12 @@ void dongle_usb_gamepad_event(uint8_t event)
             configured = true;
             break;
         case USBD_EVENT_SUSPEND:
+            dongle_usb_hid_reset();
             configured = false;
+            busy[0] = false;
+            busy[1] = false;
+            rx_busy[0] = false;
+            rx_busy[1] = false;
             break;
         case USBD_EVENT_RESET:
         case USBD_EVENT_DISCONNECTED:

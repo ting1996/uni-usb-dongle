@@ -572,7 +572,10 @@ static void audio_task(void *unused)
             continue;
         }
         if (available < usb_bytes) {
-            if (now - last_audio_rx_us <= 15000ULL) {
+            taskENTER_CRITICAL();
+            const uint64_t rx_us = last_audio_rx_us;
+            taskEXIT_CRITICAL();
+            if (now >= rx_us && (now - rx_us) <= 15000ULL) {
                 ++underflows;
             }
             epoch = frames = 0;
