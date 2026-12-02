@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from bumble import a2dp, avdtp, hci
+from bumble import a2dp, avdtp, hci, l2cap
 from bumble.device import Device
 from bumble.keys import JsonKeyStore
 from bumble.pairing import PairingConfig, PairingDelegate
@@ -48,7 +48,7 @@ SBC_CODEC_INFO = bytes([0x3F, 0xFF, 0x02, 0x35])
 def build_codec_capabilities(name: str, ldac_rate: str = "all") -> avdtp.MediaCodecCapabilities:
     key = name.strip().lower()
     if key == "ldac":
-        rate_map = {"all": 0x34, "44100": 0x20, "48000": 0x10}
+        rate_map = {"all": 0x34, "44100": 0x20, "48000": 0x10, "96000": 0x04}
         if ldac_rate not in rate_map:
             raise ValueError(f"Unsupported ldac_rate: {ldac_rate!r}")
         info = bytearray(LDAC_CODEC_INFO)
@@ -253,6 +253,15 @@ async def run_sink(args: argparse.Namespace) -> int:
     telemetry = StreamTelemetry()
     sessions: list[dict[str, Any]] = []
     stop_event = asyncio.Event()
+    sink_events: dict[str, int] = {
+        "delay_reports_sent": 0,
+        "suspends_sent": 0,
+        "starts_sent": 0,
+        "aborts_sent": 0,
+        "abrupt_disconnects": 0,
+        "rx_jitter_events": 0,
+    }
+    negotiated_mtu: dict[str, int] = {"requested": args.media_mtu, "actual": 0}
 
     print(f"[BUMBLE] Opening transport: {args.transport}", flush=True)
     async with await open_transport(args.transport) as (hci_source, hci_sink):
@@ -300,8 +309,16 @@ async def run_sink(args: argparse.Namespace) -> int:
         print(f"[BUMBLE] Powered on! AX210 BD_ADDR = {bd_addr}", flush=True)
         print(f"[BUMBLE] Name = {args.name!r}, Codecs = {codec_names}", flush=True)
 
-        listener = avdtp.Listener.for_device(device)
+        if args.media_mtu > 0:
+            listener = avdtp.Listener(registrar=None, version=(1, 3))
+            l2cap_server = device.create_l2cap_server(
+                spec=l2cap.ClassicChannelSpec(psm=avdtp.AVDTP_PSM, mtu=args.media_mtu)
+            )
+            l2cap_server.on(l2cap_server.EVENT_CONNECTION, listener.on_l2cap_connection)
+        else:
+            listener = avdtp.Listener.for_device(device)
         active_conn = None
+        action_tasks: list[asyncio.Task[Any]] = []
 
         async def _disable_scan() -> None:
             try:
@@ -316,6 +333,78 @@ async def run_sink(args: argparse.Namespace) -> int:
                 sink = server.add_sink(cap)
 
                 def make_handlers(local_sink: avdtp.LocalSink):
+                    stream_started_once = False
+
+                    def _remote_seid() -> int:
+                        if local_sink.stream is not None and local_sink.stream.remote_endpoint is not None:
+                            return int(local_sink.stream.remote_endpoint.seid)
+                        return int(local_sink.seid)
+
+                    async def _send_delay_report(delay_tenths: int = 1500) -> None:
+                        try:
+                            seid = _remote_seid()
+                            await server.send_command(avdtp.DelayReport_Command(acp_seid=seid, delay=delay_tenths))
+                            sink_events["delay_reports_sent"] += 1
+                            print(f"[AVDTP] Sent DelayReport SEID={seid} delay={delay_tenths}", flush=True)
+                        except Exception as exc:
+                            print(f"[AVDTP] DelayReport failed: {exc}", flush=True)
+
+                    async def _sink_suspend_resume_loop(interval_s: float) -> None:
+                        try:
+                            while not stop_event.is_set() and active_conn is not None:
+                                await asyncio.sleep(interval_s)
+                                if stop_event.is_set() or active_conn is None:
+                                    break
+                                seid = _remote_seid()
+                                print(f"[AVDTP] Sink-initiated SUSPEND SEID={seid}", flush=True)
+                                await server.suspend([seid])
+                                sink_events["suspends_sent"] += 1
+                                await asyncio.sleep(1.0)
+                                if stop_event.is_set() or active_conn is None:
+                                    break
+                                print(f"[AVDTP] Sink-initiated START SEID={seid}", flush=True)
+                                await server.start([seid])
+                                sink_events["starts_sent"] += 1
+                        except Exception as exc:
+                            print(f"[AVDTP] Sink suspend/resume stopped: {exc}", flush=True)
+
+                    async def _sink_abort_after(delay_s: float) -> None:
+                        try:
+                            await asyncio.sleep(delay_s)
+                            if stop_event.is_set() or active_conn is None:
+                                return
+                            seid = _remote_seid()
+                            print(f"[AVDTP] Sink-initiated ABORT SEID={seid}", flush=True)
+                            await server.abort(seid)
+                            sink_events["aborts_sent"] += 1
+                        except Exception as exc:
+                            print(f"[AVDTP] Sink abort failed: {exc}", flush=True)
+
+                    async def _abrupt_disconnect_after(delay_s: float) -> None:
+                        try:
+                            await asyncio.sleep(delay_s)
+                            conn = active_conn
+                            if conn is None or stop_event.is_set():
+                                return
+                            print(f"[BT] Abruptly disconnecting ACL handle=0x{conn.handle:04x}", flush=True)
+                            sink_events["abrupt_disconnects"] += 1
+                            await conn.disconnect(hci.HCI_CONNECTION_TIMEOUT_ERROR)
+                            stop_event.set()
+                        except Exception as exc:
+                            print(f"[BT] Abrupt disconnect failed: {exc}", flush=True)
+
+                    async def _rx_jitter_loop(jitter_ms: float, every_s: float) -> None:
+                        try:
+                            while not stop_event.is_set() and active_conn is not None:
+                                await asyncio.sleep(every_s)
+                                if stop_event.is_set() or active_conn is None:
+                                    break
+                                sink_events["rx_jitter_events"] += 1
+                                print(f"[AVDTP] Injected RX jitter {jitter_ms:.0f}ms", flush=True)
+                                time.sleep(jitter_ms / 1000.0)
+                        except Exception:
+                            pass
+
                     def on_config() -> None:
                         codec_name = classify_configured_codec(list(local_sink.configuration))
                         if telemetry.packets > 0:
@@ -323,9 +412,30 @@ async def run_sink(args: argparse.Namespace) -> int:
                         telemetry.reset_for_codec(codec_name)
                         print(f"[AVDTP] Configured SEID={local_sink.seid} codec={codec_name}", flush=True)
 
+                    def on_rtp_open() -> None:
+                        if local_sink.stream is not None and local_sink.stream.rtp_channel is not None:
+                            ch = local_sink.stream.rtp_channel
+                            negotiated_mtu["actual"] = int(getattr(ch, "mtu", 0) or 0)
+                            print(f"[AVDTP] RTP channel open rx_mtu={negotiated_mtu['actual']}", flush=True)
+                        if args.send_delay_report:
+                            action_tasks.append(asyncio.create_task(_send_delay_report(1500)))
+
                     def on_start() -> None:
+                        nonlocal stream_started_once
                         print(f"[AVDTP] Stream START SEID={local_sink.seid} codec={telemetry.codec}", flush=True)
                         asyncio.create_task(_disable_scan())
+                        if not stream_started_once:
+                            stream_started_once = True
+                            if args.send_delay_report:
+                                action_tasks.append(asyncio.create_task(_send_delay_report(1600)))
+                            if args.sink_suspend_resume > 0:
+                                action_tasks.append(asyncio.create_task(_sink_suspend_resume_loop(args.sink_suspend_resume)))
+                            if args.sink_abort_after > 0:
+                                action_tasks.append(asyncio.create_task(_sink_abort_after(args.sink_abort_after)))
+                            if args.abrupt_disconnect_after > 0:
+                                action_tasks.append(asyncio.create_task(_abrupt_disconnect_after(args.abrupt_disconnect_after)))
+                            if args.rx_jitter_ms > 0:
+                                action_tasks.append(asyncio.create_task(_rx_jitter_loop(args.rx_jitter_ms, args.rx_jitter_every)))
 
                     duration_scheduled = False
 
@@ -344,6 +454,7 @@ async def run_sink(args: argparse.Namespace) -> int:
                         print(f"[AVDTP] Stream CLOSE SEID={local_sink.seid}", flush=True)
 
                     local_sink.on(local_sink.EVENT_CONFIGURATION, on_config)
+                    local_sink.on(local_sink.EVENT_RTP_CHANNEL_OPEN, on_rtp_open)
                     local_sink.on(local_sink.EVENT_START, on_start)
                     local_sink.on(local_sink.EVENT_SUSPEND, on_suspend)
                     local_sink.on(local_sink.EVENT_CLOSE, on_close)
@@ -383,6 +494,10 @@ async def run_sink(args: argparse.Namespace) -> int:
         else:
             await stop_event.wait()
 
+        for task in action_tasks:
+            if not task.done():
+                task.cancel()
+
         if active_conn is not None:
             try:
                 await active_conn.disconnect()
@@ -396,6 +511,8 @@ async def run_sink(args: argparse.Namespace) -> int:
         summary_payload = {
             "bd_addr": bd_addr,
             "codecs_advertised": codec_names,
+            "media_mtu": negotiated_mtu,
+            "sink_events": sink_events,
             "sessions": sessions,
         }
         print("[SUMMARY]", json.dumps(summary_payload, indent=2), flush=True)
@@ -411,7 +528,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--transport", default="usb:8087:0032", help="Bumble HCI transport (default: usb:8087:0032)")
     parser.add_argument("--name", default="Bumble AX210 Headphone", help="Bluetooth device name")
     parser.add_argument("--codecs", default="ldac,aac,sbc", help="Comma-separated codecs to advertise (ldac,aac,sbc)")
-    parser.add_argument("--ldac-rate", choices=("all", "44100", "48000"), default="all", help="LDAC sample rate capability to advertise")
+    parser.add_argument("--ldac-rate", choices=("all", "44100", "48000", "96000"), default="all", help="LDAC sample rate capability to advertise")
+    parser.add_argument("--media-mtu", type=int, default=0, help="Override AVDTP L2CAP MTU (0 = Bumble default)")
+    parser.add_argument("--send-delay-report", action="store_true", help="Send AVDTP DelayReport from sink after open/start")
+    parser.add_argument("--sink-suspend-resume", type=float, default=0.0, help="Interval in seconds for sink-initiated AVDTP SUSPEND/START")
+    parser.add_argument("--sink-abort-after", type=float, default=0.0, help="Seconds after START to send sink-initiated AVDTP ABORT")
+    parser.add_argument("--abrupt-disconnect-after", type=float, default=0.0, help="Seconds after START to abruptly drop ACL link")
+    parser.add_argument("--rx-jitter-ms", type=float, default=0.0, help="Periodic RX backpressure jitter in ms (0 = disabled)")
+    parser.add_argument("--rx-jitter-every", type=float, default=3.0, help="Seconds between RX jitter injections (default: 3.0)")
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds to capture after stream START (0 = wait forever)")
     parser.add_argument("--timeout", type=float, default=0.0, help="Overall timeout in seconds (0 = no timeout)")
     parser.add_argument("--report", default="", help="Optional path to write JSON summary report")

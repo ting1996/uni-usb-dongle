@@ -1,4 +1,4 @@
-"""Repository configuration invariants for the uni-usb-dongle v2.0.0 release."""
+"""Repository configuration invariants for the uni-usb-dongle v2.0.1 release."""
 
 import configparser
 import re
@@ -87,10 +87,10 @@ class RepoConfigTests(unittest.TestCase):
             "missing-submodule error guard must appear before include $(BL_SDK_BASE)/project.build",
         )
 
-    def test_cmake_project_version_is_2_0_0(self):
+    def test_cmake_project_version_is_2_0_1(self):
         content = _read("CMakeLists.txt")
         self.assertIn(
-            "project(uni_usb_dongle VERSION 2.0.0 LANGUAGES C)",
+            "project(uni_usb_dongle VERSION 2.0.1 LANGUAGES C)",
             content,
         )
 

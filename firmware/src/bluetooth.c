@@ -174,6 +174,8 @@ static volatile uint8_t audio_state, audio_error_stage, audio_error;
 static uint8_t audio_target[6];
 static volatile bool restore_page_scan;
 static volatile bool page_scan_activity_dirty;
+static volatile bool a2dp_sig_open, a2dp_media_open, a2dp_reconfig_pending, a2dp_ldac_mtu_blocked;
+static SemaphoreHandle_t a2dp_media_lock;
 /* Explicitly armed diagnostic capture, read back over management HID. */
 static uint8_t media_capture[1024];
 static volatile uint16_t media_capture_size;
@@ -505,11 +507,41 @@ static void trace_signal(const char *direction, struct bt_conn *conn, uint16_t c
 int __real_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
 int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
+    if (!buf) {
+        return -EINVAL;
+    }
+    struct bt_conn *conn = NULL;
+    uint16_t cid = 0U;
+    uint16_t mtu = 0U;
+    taskENTER_CRITICAL();
+    if (chan && chan->conn && chan->conn->state == BT_CONN_CONNECTED) {
+        conn = bt_conn_ref(chan->conn);
+        if (conn->type == BT_CONN_TYPE_BR) {
+            const struct bt_l2cap_br_chan *br = (const struct bt_l2cap_br_chan *)chan;
+            cid = br->tx.cid;
+            mtu = br->tx.mtu;
+        }
+    }
+    taskEXIT_CRITICAL();
+    if (!conn) {
+        return -ENOTCONN;
+    }
+    if (conn->type == BT_CONN_TYPE_BR) {
+        if (buf->len > mtu) {
+            bt_conn_unref(conn);
+            return -EMSGSIZE;
+        }
 #ifdef DONGLE_BT_SIGNAL_TRACE
-    if (chan->conn && chan->conn->type == BT_CONN_TYPE_BR)
-        trace_signal("TX", chan->conn, ((struct bt_l2cap_br_chan *)chan)->tx.cid, buf);
+        trace_signal("TX", conn, cid, buf);
 #endif
-    return __real_bt_l2cap_chan_send(chan, buf);
+        const int sent_len = (int)buf->len;
+        bt_l2cap_send(conn, cid, buf);
+        bt_conn_unref(conn);
+        return sent_len;
+    }
+    const int err = __real_bt_l2cap_chan_send(chan, buf);
+    bt_conn_unref(conn);
+    return err;
 }
 #ifdef DONGLE_BT_SIGNAL_TRACE
 void __real_bt_l2cap_recv(struct bt_conn *conn, struct net_buf *buf);
@@ -895,6 +927,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         sco_disconnect_sent = false;
         sco_msbc_active = false;
         a2dp_suspended_for_mic = false;
+        a2dp_reconfig_pending = false;
+        a2dp_ldac_mtu_blocked = false;
         dongle_mic_pipeline_set_hfp_state(false, false, false);
         dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
         audio_failure(5, reason);
@@ -1045,7 +1079,6 @@ static struct bt_l2cap_br_chan a2dp_sig_chan;
 static struct bt_l2cap_br_chan a2dp_media_chan;
 static struct bt_conn *a2dp_acl_conn;
 static const struct bt_l2cap_chan_ops a2dp_media_ops;
-static volatile bool a2dp_sig_open, a2dp_media_open, a2dp_reconfig_pending;
 static volatile uint8_t a2dp_preferred_codec = DONGLE_AUDIO_CODEC_AUTO;
 static volatile uint32_t a2dp_usb_sample_rate_hz = 44100U;
 static volatile uint8_t a2dp_active_codec = 0xFFU;
@@ -1054,6 +1087,11 @@ static volatile uint16_t a2dp_media_mtu = 672U;
 
 static dongle_audio_codec_t effective_a2dp_codec(void)
 {
+    if (a2dp_ldac_mtu_blocked &&
+        (a2dp_preferred_codec == DONGLE_AUDIO_CODEC_AUTO ||
+         a2dp_preferred_codec == DONGLE_AUDIO_CODEC_LDAC)) {
+        return DONGLE_AUDIO_CODEC_AAC;
+    }
     if (a2dp_preferred_codec == DONGLE_AUDIO_CODEC_AUTO &&
         dongle_bluetooth_connected() != 0U) {
         return DONGLE_AUDIO_CODEC_SBC;
@@ -1083,8 +1121,12 @@ static struct net_buf *a2dp_alloc_rx(struct bt_l2cap_chan *chan)
 
 static int a2dp_send_l2cap(struct bt_l2cap_br_chan *ch, const uint8_t *data, size_t len)
 {
-    if (!ch->chan.conn || len > 1008U) {
-        return -EINVAL;
+    if (!ch->chan.conn) {
+        return -ENOTCONN;
+    }
+    const uint16_t max_len = (ch->tx.mtu >= 48U && ch->tx.mtu <= 1008U) ? ch->tx.mtu : 1008U;
+    if (len > max_len) {
+        return -EMSGSIZE;
     }
     struct net_buf *buf = net_buf_alloc(&hid_tx_pool, K_NO_WAIT);
     if (!buf) {
@@ -1117,19 +1159,35 @@ static int a2dp_open_media_cb(void *user)
     if (a2dp_media_open) {
         return dongle_a2dp_source_media_connected(&a2dp_src);
     }
+    if (a2dp_media_lock != NULL) {
+        (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+    }
     memset(&a2dp_media_chan, 0, sizeof(a2dp_media_chan));
     a2dp_media_chan.chan.ops = &a2dp_media_ops;
     a2dp_media_chan.rx.mtu = 1008U;
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
+    }
     return bt_l2cap_chan_connect(a2dp_acl_conn, &a2dp_media_chan.chan, 0x0019U);
 }
 
 static void a2dp_close_media_cb(void *user)
 {
     (void)user;
-    if (a2dp_media_chan.chan.conn) {
-        (void)bt_l2cap_chan_disconnect(&a2dp_media_chan.chan);
+    struct bt_l2cap_chan *chan = NULL;
+    if (a2dp_media_lock != NULL) {
+        (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
     }
     a2dp_media_open = false;
+    if (a2dp_media_chan.chan.conn) {
+        chan = &a2dp_media_chan.chan;
+    }
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
+    }
+    if (chan != NULL) {
+        (void)bt_l2cap_chan_disconnect(chan);
+    }
 }
 
 static void a2dp_on_state_cb(void *user, dongle_a2dp_stream_state_t state,
@@ -1137,11 +1195,23 @@ static void a2dp_on_state_cb(void *user, dongle_a2dp_stream_state_t state,
 {
     (void)user;
     if (state == DONGLE_A2DP_STATE_STREAMING) {
+        uint16_t mtu = a2dp_media_chan.tx.mtu;
+        if (mtu < 256U) {
+            mtu = 672U;
+        } else if (mtu > 1008U) {
+            mtu = 1008U;
+        }
+        if (codec == DONGLE_AUDIO_CODEC_LDAC && mtu < 679U && !a2dp_ldac_mtu_blocked) {
+            a2dp_ldac_mtu_blocked = true;
+            a2dp_reconfig_pending = true;
+            a2dp_active_codec = 0xFFU;
+            dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
+            printf("[RADIO] A2DP LDAC MTU %u < 679; switching to AAC\r\n", mtu);
+            return;
+        }
         a2dp_active_codec = codec;
         a2dp_bt_sample_rate_hz = rate_hz ? rate_hz : 44100U;
         audio_state = 5;
-        uint16_t mtu = a2dp_media_chan.tx.mtu;
-        if (mtu < 256U || mtu > 1008U) mtu = 672U;
         a2dp_media_mtu = mtu;
         dongle_usb_audio_streaming(true, codec, a2dp_bt_sample_rate_hz, mtu);
 #ifdef CONFIG_BT_AVRCP
@@ -1192,10 +1262,18 @@ static void a2dp_sig_connected(struct bt_l2cap_chan *chan)
 static void a2dp_sig_disconnected(struct bt_l2cap_chan *chan)
 {
     peer_t *p = find_peer(chan->conn);
+    if (a2dp_media_lock != NULL) {
+        (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+    }
     a2dp_sig_open = false;
     a2dp_media_open = false;
+    a2dp_reconfig_pending = false;
+    a2dp_ldac_mtu_blocked = false;
     a2dp_acl_conn = NULL;
     a2dp_active_codec = 0xFFU;
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
+    }
     dongle_a2dp_source_reset(&a2dp_src);
     dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
     if (p && p->role) {
@@ -1229,8 +1307,14 @@ static void a2dp_media_connected(struct bt_l2cap_chan *chan)
 static void a2dp_media_disconnected(struct bt_l2cap_chan *chan)
 {
     (void)chan;
+    if (a2dp_media_lock != NULL) {
+        (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+    }
     a2dp_media_open = false;
     a2dp_active_codec = 0xFFU;
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
+    }
     dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
     printf("[RADIO] AVDTP media disconnected\r\n");
 }
@@ -1270,9 +1354,15 @@ static int avdtp_l2cap_accept(struct bt_conn *conn, struct bt_l2cap_chan **chan)
         return 0;
     }
     if (a2dp_sig_open && !a2dp_media_open && !a2dp_media_chan.chan.conn) {
+        if (a2dp_media_lock != NULL) {
+            (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+        }
         memset(&a2dp_media_chan, 0, sizeof(a2dp_media_chan));
         a2dp_media_chan.chan.ops = &a2dp_media_ops;
         a2dp_media_chan.rx.mtu = 1008U;
+        if (a2dp_media_lock != NULL) {
+            xSemaphoreGive(a2dp_media_lock);
+        }
         *chan = &a2dp_media_chan.chan;
         return 0;
     }
@@ -1666,6 +1756,7 @@ static void radio_task(void *unused)
             if (!connection) continue;
             if (p->role && p->authenticated && a2dp_reconfig_pending && a2dp_sig_open) {
                 a2dp_reconfig_pending = false;
+                dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
                 (void)dongle_a2dp_source_reconfigure(
                     &a2dp_src, effective_a2dp_codec(),
                     a2dp_usb_sample_rate_hz);
@@ -2326,13 +2417,18 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
     if (pdu == NULL || len == 0U) {
         return -ENOTCONN;
     }
+    if (a2dp_media_lock != NULL &&
+        xSemaphoreTake(a2dp_media_lock, pdMS_TO_TICKS(5U)) != pdTRUE) {
+        return -EAGAIN;
+    }
     struct bt_conn *conn = NULL;
-    taskENTER_CRITICAL();
     if (a2dp_media_open && a2dp_media_chan.chan.conn != NULL) {
         conn = bt_conn_ref(a2dp_media_chan.chan.conn);
     }
-    taskEXIT_CRITICAL();
     if (!conn) {
+        if (a2dp_media_lock != NULL) {
+            xSemaphoreGive(a2dp_media_lock);
+        }
         return -ENOTCONN;
     }
     if (media_capture_armed && len <= sizeof(media_capture)) {
@@ -2344,6 +2440,9 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
     }
     const int err = a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
     bt_conn_unref(conn);
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
+    }
     return err;
 }
 void dongle_bluetooth_set_audio_codec(uint8_t codec)
@@ -2772,9 +2871,10 @@ int dongle_bluetooth_start(dongle_device_catalog_t *devices, dongle_settings_sto
     dongle_hfp_ag_init(&hfp_ag);
     dongle_bluetooth_storage_bind(store);
     ready_signal = xSemaphoreCreateBinary(); operations = xQueueCreate(4, sizeof(operation_t));
-    if (!ready_signal || !operations) return -ENOMEM;
+    a2dp_media_lock = xSemaphoreCreateMutex();
+    if (!ready_signal || !operations || !a2dp_media_lock) return -ENOMEM;
     if (rfparam_init(0, NULL, 0)) return -EIO;
-    net_buf_init(&hid_tx_pool, 18, BT_L2CAP_BUF_SIZE(1024), NULL);
+    net_buf_init(&hid_tx_pool, 26, BT_L2CAP_BUF_SIZE(1024), NULL);
     net_buf_init(&hid_rx_pool, 14, BT_L2CAP_BUF_SIZE(1024), NULL);
     const dongle_a2dp_source_callbacks_t a2dp_cb = {
         .send_signal = a2dp_sig_send_cb,

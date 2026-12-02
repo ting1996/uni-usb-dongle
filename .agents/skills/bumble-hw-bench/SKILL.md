@@ -134,6 +134,10 @@ Use `tools\bumble_stress_test.py` to run multi-cycle reliability and sustained c
   ```powershell
   .venv-bumble\Scripts\python.exe tools\bumble_stress_test.py --suite reliability --cycles 5 --remove-audio-first --report reliability_report.json
   ```
+- **Edge-case suite** (`edge_ldac_48k_96k`, `edge_small_mtu_672`, `edge_live_codec_reconfig`, `edge_usb_burst_pause_resume`, `edge_sink_suspend_delay_report`, `edge_abrupt_drop_mid_stream`, `edge_coex_48k_midstream_ctrl_toggle`, `edge_ytmusic_long_ldac_soak`, `edge_ytmusic_track_skip_cycles`, `edge_ytmusic_rf_jitter_backpressure`):
+  ```powershell
+  .venv-bumble\Scripts\python.exe tools\bumble_stress_test.py --suite edge --connect-timeout 45 --uart-port COM7 --rts-reset-on-fail --remove-audio-first --report edge_report.json
+  ```
 - **Stress suite** (`stress_coex_soak`, `stress_poll_sweep`, `stress_coex_750hz_burst`):
   ```powershell
   .venv-bumble\Scripts\python.exe tools\bumble_stress_test.py --suite stress --soak-duration 60 --step-duration 10 --report stress_report.json
@@ -148,6 +152,16 @@ Scenarios:
 - `rel_controller_cycle`: Repeated UB500 DualSense 250 Hz connect, input stream, and disconnect cycles.
 - `rel_codec_switch`: Sequential A2DP codec negotiation across AAC and LDAC 44.1 kHz.
 - `rel_coex_drop_recover`: Concurrent AX210 + UB500 session dropping UB500 mid-stream while verifying audio stays glitch-free.
+- `edge_ldac_48k_96k`: Sony BRAVIA Theatre U-like sink (`ldac,aac,sbc`, `--ldac-rate all`) with 48k -> 96k -> 44.1k -> 48k playback transitions.
+- `edge_small_mtu_672`: Sink negotiating `--media-mtu 672` (verifies LDAC < 679 MTU fallback to 160 kbps AAC).
+- `edge_live_codec_reconfig`: Live mid-session A2DP codec switching (`ldac -> aac -> sbc -> ldac`) without disconnecting.
+- `edge_usb_burst_pause_resume`: Rapid short USB audio bursts with pause gaps and 44.1/48 kHz transitions.
+- `edge_sink_suspend_delay_report`: Sink-initiated `AVDTP DelayReport` + `AVDTP SUSPEND/START` mid-stream.
+- `edge_abrupt_drop_mid_stream`: Abrupt ACL drop mid-stream under 500 Hz DualSense coexistence followed by clean reconnect.
+- `edge_coex_48k_midstream_ctrl_toggle`: Connecting and disconnecting a 500 Hz DualSense controller mid-audio-stream (dynamic USB re-enumeration + live codec switch).
+- `edge_ytmusic_long_ldac_soak`: 20 s broadband music-like PCM soak with `AVDTP DelayReport` and 1 Hz WebHID `radio_state` + `audio_metrics` polling.
+- `edge_ytmusic_track_skip_cycles`: 3 back-to-back 7 s broadband music tracks separated by 0.5 s pauses (emulating YouTube Music track skips).
+- `edge_ytmusic_rf_jitter_backpressure`: 15 s broadband music stream under periodic 40 ms ACL RX backpressure jitter (`--rx-jitter-ms 40 --rx-jitter-every 3.0`).
 - `stress_coex_soak`: Sustained concurrent LDAC 44.1 kHz + DualSense 500 Hz soak (`--soak-duration`).
 - `stress_poll_sweep`: Coexistence sweep across `250hz`, `500hz`, and `750hz` DualSense USB polling rates.
 - `stress_coex_750hz_burst`: High-rate 750 Hz DualSense + LDAC 44.1 kHz coexistence stress.

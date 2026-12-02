@@ -77,12 +77,13 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         clean_log = "[RADIO] ready\n[AUDIO] stream started\n"
         self.assertEqual(bst.scan_uart_anomalies(clean_log), [])
 
-        dirty_log = "[RADIO] ok\nGuru Meditation Error: Core 0 panic'ed\nassertion failed at foo.c:10\n"
+        dirty_log = "[RADIO] ok\nGuru Meditation Error: Core 0 panic'ed\nassertion failed at foo.c:10\n[FATAL] FreeRTOS malloc failed (free=0)\n"
         hits = bst.scan_uart_anomalies(dirty_log)
-        self.assertEqual(len(hits), 2)
+        self.assertEqual(len(hits), 3)
 
     def test_resolve_scenarios(self):
         self.assertEqual(bst.resolve_scenarios("reliability", None), list(bst.RELIABILITY_SCENARIOS))
+        self.assertEqual(bst.resolve_scenarios("edge", None), list(bst.EDGE_SCENARIOS))
         self.assertEqual(bst.resolve_scenarios("stress", None), list(bst.STRESS_SCENARIOS))
         self.assertEqual(bst.resolve_scenarios("all", None), list(bst.ALL_SCENARIOS))
         self.assertEqual(
@@ -95,6 +96,11 @@ class BumbleStressTestUnitTests(unittest.TestCase):
     def test_build_sine_tone_pcm(self):
         pcm = bst.build_sine_tone_pcm(seconds=0.5, rate=44100, amplitude=8000)
         self.assertEqual(len(pcm), 22050 * 4)
+        music = bst.build_music_like_pcm(seconds=0.5, rate=44100, amplitude=12000)
+        self.assertEqual(len(music), 22050 * 4)
+        self.assertIn("edge_ytmusic_long_ldac_soak", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_ytmusic_track_skip_cycles", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_ytmusic_rf_jitter_backpressure", bst.EDGE_SCENARIOS)
 
     def test_parse_args_defaults(self):
         args = bst.parse_args(["--suite", "stress", "--cycles", "2", "--soak-duration", "45"])

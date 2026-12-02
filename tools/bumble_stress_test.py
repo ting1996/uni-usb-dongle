@@ -79,6 +79,7 @@ CMD_DISCONNECT = 0x1A
 
 READY_RE = re.compile(r"Ready and discoverable/connectable at ([0-9A-Fa-f:]{17})")
 UART_FATAL_PATTERNS = (
+    re.compile(r"\[FATAL\]", re.IGNORECASE),
     re.compile(r"Guru Meditation", re.IGNORECASE),
     re.compile(r"\bHardFault\b", re.IGNORECASE),
     re.compile(r"\bassert(?:ion)?\s+failed\b", re.IGNORECASE),
@@ -92,12 +93,24 @@ RELIABILITY_SCENARIOS = (
     "rel_codec_switch",
     "rel_coex_drop_recover",
 )
+EDGE_SCENARIOS = (
+    "edge_ldac_48k_96k",
+    "edge_small_mtu_672",
+    "edge_live_codec_reconfig",
+    "edge_usb_burst_pause_resume",
+    "edge_sink_suspend_delay_report",
+    "edge_abrupt_drop_mid_stream",
+    "edge_coex_48k_midstream_ctrl_toggle",
+    "edge_ytmusic_long_ldac_soak",
+    "edge_ytmusic_track_skip_cycles",
+    "edge_ytmusic_rf_jitter_backpressure",
+)
 STRESS_SCENARIOS = (
     "stress_coex_soak",
     "stress_poll_sweep",
     "stress_coex_750hz_burst",
 )
-ALL_SCENARIOS = RELIABILITY_SCENARIOS + STRESS_SCENARIOS
+ALL_SCENARIOS = RELIABILITY_SCENARIOS + EDGE_SCENARIOS + STRESS_SCENARIOS
 
 
 @dataclass
@@ -216,6 +229,8 @@ def resolve_scenarios(suite: str, selected: list[str] | None) -> list[str]:
         return list(dict.fromkeys(selected))
     if suite == "reliability":
         return list(RELIABILITY_SCENARIOS)
+    if suite == "edge":
+        return list(EDGE_SCENARIOS)
     if suite == "stress":
         return list(STRESS_SCENARIOS)
     if suite == "all":
@@ -231,6 +246,30 @@ def build_sine_tone_pcm(seconds: float, rate: int = 44100, freq: float = 440.0, 
     for i in range(total_frames):
         val = round(amplitude * math.sin(step * i))
         struct.pack_into("<hh", buf, i * 4, val, val)
+    return bytes(buf)
+
+
+def build_music_like_pcm(seconds: float, rate: int = 44100, amplitude: int = 12000) -> bytes:
+    """Generate broadband stereo music-like PCM with harmonics, stereo width, and transients."""
+    total_frames = int(round(seconds * rate))
+    buf = bytearray(total_frames * 4)
+    two_pi = 2.0 * math.pi
+    l_freqs = (110.0, 220.0, 329.63, 440.0, 659.25, 1318.5, 3520.0)
+    r_freqs = (110.0, 221.5, 331.0, 440.0, 662.0, 1325.0, 3535.0)
+    weights = (0.28, 0.22, 0.16, 0.14, 0.10, 0.06, 0.04)
+    beat_samples = max(1, rate // 2)
+    for i in range(total_frames):
+        t = i / rate
+        beat_pos = (i % beat_samples) / rate
+        env = 0.65 + 0.35 * math.exp(-beat_pos * 12.0)
+        l_sum = 0.0
+        r_sum = 0.0
+        for lf, rf, w in zip(l_freqs, r_freqs, weights):
+            l_sum += w * math.sin(two_pi * lf * t)
+            r_sum += w * math.sin(two_pi * rf * t + 0.4)
+        l_val = max(-32767, min(32767, round(amplitude * env * l_sum)))
+        r_val = max(-32767, min(32767, round(amplitude * env * r_sum)))
+        struct.pack_into("<hh", buf, i * 4, l_val, r_val)
     return bytes(buf)
 
 
@@ -502,8 +541,10 @@ def play_tone_stream_windows(
     amplitude: int = 8000,
     on_progress: Callable[[float, int], None] | None = None,
     progress_interval: float = 60.0,
+    rate: int = 44100,
+    music: bool = False,
 ) -> int:
-    """Stream gapless 44.1 kHz stereo 440 Hz PCM via ping-pong waveOut buffers."""
+    """Stream gapless stereo PCM via ping-pong waveOut buffers."""
     winmm = ctypes.WinDLL("winmm", use_last_error=True)
     WHDR_DONE = 0x00000001
     WAVE_FORMAT_PCM = 1
@@ -525,15 +566,19 @@ def play_tone_stream_windows(
     winmm.waveOutClose.argtypes = [ctypes.c_void_p]
     winmm.waveOutClose.restype = wintypes.UINT
 
-    chunk = build_sine_tone_pcm(seconds=1.0, rate=44100, freq=440.0, amplitude=amplitude)
+    chunk = (
+        build_music_like_pcm(seconds=1.0, rate=rate, amplitude=amplitude)
+        if music
+        else build_sine_tone_pcm(seconds=1.0, rate=rate, freq=440.0, amplitude=amplitude)
+    )
     chunk_len = len(chunk)
     total_chunks = max(1, int(round(seconds)))
 
     wfx = WAVEFORMATEX(
         wFormatTag=WAVE_FORMAT_PCM,
         nChannels=2,
-        nSamplesPerSec=44100,
-        nAvgBytesPerSec=44100 * 4,
+        nSamplesPerSec=rate,
+        nAvgBytesPerSec=rate * 4,
         nBlockAlign=4,
         wBitsPerSample=16,
         cbSize=0,
@@ -604,6 +649,8 @@ def play_tone_on_dongle(
     amplitude: int = 8000,
     on_progress: Callable[[float, int], None] | None = None,
     progress_interval: float = 60.0,
+    rate: int = 44100,
+    music: bool = False,
 ) -> int:
     last_exc: Exception | None = None
     for _ in range(5):
@@ -616,15 +663,52 @@ def play_tone_on_dongle(
                     amplitude=amplitude,
                     on_progress=on_progress,
                     progress_interval=progress_interval,
+                    rate=rate,
+                    music=music,
                 )
-            pcm = build_sine_tone_pcm(seconds=seconds, rate=44100, amplitude=amplitude)
-            play_pcm_windows(dev_id, pcm, timeout=seconds + 15.0)
+            pcm = (
+                build_music_like_pcm(seconds=seconds, rate=rate, amplitude=amplitude)
+                if music
+                else build_sine_tone_pcm(seconds=seconds, rate=rate, amplitude=amplitude)
+            )
+            play_pcm_windows(dev_id, pcm, sample_rate=rate, timeout=seconds + 15.0)
             return len(pcm)
         except (OSError, RuntimeError) as exc:
             last_exc = exc
             time.sleep(0.5)
     assert last_exc is not None
     raise last_exc
+
+
+def play_music_on_dongle(
+    seconds: float,
+    amplitude: int = 12000,
+    on_progress: Callable[[float, int], None] | None = None,
+    progress_interval: float = 60.0,
+    rate: int = 44100,
+) -> int:
+    return play_tone_on_dongle(
+        seconds=seconds,
+        amplitude=amplitude,
+        on_progress=on_progress,
+        progress_interval=progress_interval,
+        rate=rate,
+        music=True,
+    )
+
+
+def set_live_codec(device: str, codec_name: str, seq: int = 110) -> None:
+    """Switch preferred A2DP codec on M62 without changing USB profile or poll rate."""
+    with HidPort(device) as port:
+        prof = read_profile_state(port, sequence=seq)
+        set_profile(
+            port,
+            int(prof["active"]),
+            CODEC_IDS[codec_name],
+            persist=False,
+            ds_poll_rate=0xFF,
+            sequence=seq + 1,
+        )
 
 
 class HardwareTestRunner:
@@ -647,6 +731,13 @@ class HardwareTestRunner:
         duration: float,
         timeout: float,
         tag: str,
+        media_mtu: int = 0,
+        send_delay_report: bool = False,
+        sink_suspend_resume: float = 0.0,
+        sink_abort_after: float = 0.0,
+        abrupt_disconnect_after: float = 0.0,
+        rx_jitter_ms: float = 0.0,
+        rx_jitter_every: float = 3.0,
     ) -> BumbleProcess:
         report_path = self._report_file(f"ax210_{tag}")
         cmd = [
@@ -665,6 +756,18 @@ class HardwareTestRunner:
             "--report",
             str(report_path),
         ]
+        if media_mtu > 0:
+            cmd.extend(["--media-mtu", str(media_mtu)])
+        if send_delay_report:
+            cmd.append("--send-delay-report")
+        if sink_suspend_resume > 0:
+            cmd.extend(["--sink-suspend-resume", str(sink_suspend_resume)])
+        if sink_abort_after > 0:
+            cmd.extend(["--sink-abort-after", str(sink_abort_after)])
+        if abrupt_disconnect_after > 0:
+            cmd.extend(["--abrupt-disconnect-after", str(abrupt_disconnect_after)])
+        if rx_jitter_ms > 0:
+            cmd.extend(["--rx-jitter-ms", str(rx_jitter_ms), "--rx-jitter-every", str(rx_jitter_every)])
         proc = BumbleProcess(cmd, report_path, f"AX210({codecs})")
         proc.start(ready_timeout=self.args.ready_timeout)
         return proc
@@ -761,7 +864,7 @@ class HardwareTestRunner:
                     st = radio_state(port)
                 if st.get("audio_authenticated") and st.get("audio_connected"):
                     return
-                if st.get("audio_state") == 6 and st.get("audio_error") == 16 and (time.monotonic() - last_retry) >= 1.5:
+                if st.get("audio_state") == 6 and (time.monotonic() - last_retry) >= 1.5:
                     send_bt_command(self.args.device, CMD_PAIR_AUDIO, addr, seq=125)
                     last_retry = time.monotonic()
             except (OSError, ValueError):
@@ -855,6 +958,7 @@ class HardwareTestRunner:
                 desc="both AX210 and UB500 connected",
                 procs=[ax210, ub500],
             )
+            time.sleep(2.0)  # Let Windows USB audio re-enumeration settle
             before = read_radio_state_retry(self.args.device)
             expected_1 = play_tone_on_dongle(4.0)
             # Drop controller mid-session while audio stays connected
@@ -867,6 +971,7 @@ class HardwareTestRunner:
                 timeout=10.0,
                 desc="controller disconnected while audio remains connected",
             )
+            time.sleep(2.0)  # Let Windows USB audio re-enumeration settle
             expected_2 = play_tone_on_dongle(3.0)
             after = read_radio_state_retry(self.args.device)
             deltas = compute_radio_deltas(before, after)
@@ -894,6 +999,7 @@ class HardwareTestRunner:
                 desc=f"coex connected ({poll_name})",
                 procs=[ax210, ub500],
             )
+            time.sleep(2.0)  # Let Windows USB audio re-enumeration settle
             before = read_radio_state_retry(self.args.device)
             with HidPort(self.args.device) as port:
                 ds_before = read_dualsense_metrics(port, slot=0, sequence=132)
@@ -970,6 +1076,386 @@ class HardwareTestRunner:
         print(f"[STRESS] stress_coex_750hz_burst ({self.args.step_duration}s @ 750 Hz + LDAC 44.1k)...", flush=True)
         return self._run_coex_window("750hz", 750.0, float(self.args.step_duration), tag="burst750")
 
+    def scenario_edge_ldac_48k_96k(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_ldac_48k_96k (48k -> 96k -> 44.1k -> 48k on Theatre U-like sink)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=140)
+        ax210 = self._start_ax210("ldac,aac,sbc", "all", duration=20.0, timeout=75.0, tag="edge_48_96")
+        failures: list[str] = []
+        steps: list[dict[str, Any]] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            expected_total = 0
+            for rate in (48000, 96000, 44100, 48000):
+                b0 = read_radio_state_retry(self.args.device)
+                _ = play_tone_on_dongle(4.0, rate=rate)
+                exp = int(round(4.0 * 44100)) * 4
+                b1 = read_radio_state_retry(self.args.device)
+                d = compute_radio_deltas(b0, b1)
+                expected_total += exp
+                steps.append({"rate": rate, "expected_pcm_bytes": exp, "deltas": d})
+                if d["overflows"] > 0:
+                    failures.append(f"rate={rate}: overflows={d['overflows']}")
+                if d["underflows"] > 0:
+                    failures.append(f"rate={rate}: underflows={d['underflows']}")
+                if d["audio_errors"] > 0:
+                    failures.append(f"rate={rate}: audio_errors={d['audio_errors']}")
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_total, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "steps": steps, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_small_mtu_672(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_small_mtu_672 (media_mtu=672, 48kHz)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=142)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc", "all", duration=8.0, timeout=45.0, tag="edge_mtu672", media_mtu=672
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(5.0, rate=48000)
+            expected_bytes = int(round(5.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_live_codec_reconfig(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_live_codec_reconfig (ldac -> aac -> sbc -> ldac mid-session)...", flush=True)
+        set_live_codec(self.args.device, "ldac", seq=144)
+        ax210 = self._start_ax210("ldac,aac,sbc", "all", duration=20.0, timeout=75.0, tag="edge_reconf")
+        failures: list[str] = []
+        steps: list[dict[str, Any]] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            expected_total = 0
+            for idx, codec_name in enumerate(("ldac", "aac", "sbc", "ldac")):
+                if idx > 0:
+                    set_live_codec(self.args.device, codec_name, seq=146 + idx * 2)
+                    time.sleep(1.5)
+                    self._wait_with_proc_logs(
+                        lambda s: bool(s.get("audio_connected")) and bool(s.get("audio_authenticated")),
+                        timeout=15.0,
+                        desc=f"audio ready after live switch to {codec_name}",
+                        procs=[ax210],
+                    )
+                b0 = read_radio_state_retry(self.args.device)
+                _ = play_tone_on_dongle(3.0, rate=48000)
+                exp = int(round(3.0 * 44100)) * 4
+                b1 = read_radio_state_retry(self.args.device)
+                d = compute_radio_deltas(b0, b1)
+                expected_total += exp
+                steps.append({"codec": codec_name, "expected_pcm_bytes": exp, "deltas": d})
+                if d["overflows"] > 0:
+                    failures.append(f"codec={codec_name}: overflows={d['overflows']}")
+                if d["underflows"] > 0:
+                    failures.append(f"codec={codec_name}: underflows={d['underflows']}")
+                if d["audio_errors"] > 0:
+                    failures.append(f"codec={codec_name}: audio_errors={d['audio_errors']}")
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_total, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "steps": steps, "ax210": ax_report}
+        finally:
+            set_live_codec(self.args.device, "auto", seq=158)
+            ax210.stop()
+
+    def scenario_edge_usb_burst_pause_resume(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_usb_burst_pause_resume (rapid short bursts + 44.1k/48k transitions)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=160)
+        ax210 = self._start_ax210("ldac,aac,sbc", "all", duration=16.0, timeout=65.0, tag="edge_burst")
+        failures: list[str] = []
+        bursts: list[dict[str, Any]] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            expected_total = 0
+            plan = ((0.5, 48000, 0.2), (1.0, 48000, 0.5), (0.6, 44100, 0.2), (2.0, 48000, 0.3), (1.5, 48000, 0.0))
+            for secs, rate, pause_s in plan:
+                _ = play_tone_on_dongle(secs, rate=rate)
+                exp = int(round(secs * 44100)) * 4
+                expected_total += exp
+                bursts.append({"seconds": secs, "rate": rate, "bytes": exp})
+                if pause_s > 0:
+                    time.sleep(pause_s)
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(
+                evaluate_audio_metrics(
+                    deltas,
+                    expected_total,
+                    ax_report,
+                    ScenarioThresholds(min_usb_audio_ratio=0.90, min_bt_audio_ratio=0.80),
+                )
+            )
+            return failures, {"deltas": deltas, "bursts": bursts, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_sink_suspend_delay_report(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_sink_suspend_delay_report (DelayReport + sink SUSPEND/START)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=162)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=11.0,
+            timeout=55.0,
+            tag="edge_susp_dr",
+            send_delay_report=True,
+            sink_suspend_resume=2.5,
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(8.0, rate=48000)
+            expected_bytes = int(round(8.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            # During a 1s sink-initiated SUSPEND, USB still streams ~1s of PCM that cannot go over BT.
+            failures.extend(
+                evaluate_audio_metrics(
+                    deltas,
+                    expected_bytes,
+                    ax_report,
+                    ScenarioThresholds(min_usb_audio_ratio=0.90, min_bt_audio_ratio=0.60),
+                )
+            )
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_abrupt_drop_mid_stream(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_abrupt_drop_mid_stream (abrupt ACL drop under 500Hz coex + reconnect)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=164)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=10.0,
+            timeout=45.0,
+            tag="edge_drop1",
+            abrupt_disconnect_after=3.0,
+        )
+        ub500 = self._start_ub500(rate=500.0, duration=14.0, timeout=60.0, tag="edge_drop")
+        failures: list[str] = []
+        ax210_rec: BumbleProcess | None = None
+        try:
+            self._pair_audio_and_wait(ax210)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=166)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="coex connected before abrupt drop",
+                procs=[ax210, ub500],
+            )
+            before_drop = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(5.0, rate=48000)
+            ax_report_1 = ax210.wait_and_read_report(timeout=15.0)
+            after_drop = read_radio_state_retry(self.args.device)
+            drop_deltas = compute_radio_deltas(before_drop, after_drop)
+            if drop_deltas["overflows"] > 0:
+                failures.append(f"during drop: overflows={drop_deltas['overflows']}")
+            if drop_deltas["underflows"] > 0:
+                failures.append(f"during drop: underflows={drop_deltas['underflows']}")
+
+            # Verify dongle is alive and can reconnect cleanly to AX210
+            ax210_rec = self._start_ax210("ldac,aac,sbc", "all", duration=8.0, timeout=45.0, tag="edge_drop2")
+            self._pair_audio_and_wait(ax210_rec)
+            before_rec = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(4.0, rate=48000)
+            exp_rec = int(round(4.0 * 44100)) * 4
+            after_rec = read_radio_state_retry(self.args.device)
+            rec_deltas = compute_radio_deltas(before_rec, after_rec)
+            disconnect_targets(self.args.device, [ax210_rec.bd_addr or "", ub500.bd_addr or ""])
+            ax_report_2 = ax210_rec.wait_and_read_report(timeout=20.0)
+            ub_report = ub500.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(rec_deltas, exp_rec, ax_report_2, self.thresholds))
+            failures.extend(evaluate_controller_metrics(ub_report, 500.0, self.thresholds))
+            return failures, {
+                "drop_deltas": drop_deltas,
+                "rec_deltas": rec_deltas,
+                "ax210_drop": ax_report_1,
+                "ax210_recover": ax_report_2,
+                "ub500": ub_report,
+            }
+        finally:
+            ax210.stop()
+            if ax210_rec is not None:
+                ax210_rec.stop()
+            ub500.stop()
+
+    def scenario_edge_coex_48k_midstream_ctrl_toggle(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_coex_48k_midstream_ctrl_toggle (connect/disconnect 500Hz controller mid-stream)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=170)
+        ax210 = self._start_ax210("ldac,aac,sbc", "all", duration=22.0, timeout=90.0, tag="edge_toggle")
+        ub500 = self._start_ub500(rate=500.0, duration=10.0, timeout=75.0, tag="edge_toggle")
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            _ = play_tone_on_dongle(3.0, rate=48000)
+            exp1 = int(round(3.0 * 44100)) * 4
+
+            # Connect controller mid-session (triggers USB re-enum + coex)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub500.bd_addr or "", seq=172)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="UB500 connected mid-stream",
+                procs=[ax210, ub500],
+            )
+            time.sleep(2.0)  # Let USB re-enumeration settle on Windows
+            _ = play_tone_on_dongle(4.0, rate=48000)
+            exp2 = int(round(4.0 * 44100)) * 4
+
+            # Disconnect controller mid-session (triggers USB re-enum back)
+            ub_report = ub500.wait_and_read_report(timeout=20.0)
+            send_bt_command(self.args.device, CMD_DISCONNECT, ub500.bd_addr or "", seq=174)
+            wait_for_radio_condition(
+                self.args.device,
+                lambda s: int(s.get("controllers", 0)) == 0 and bool(s.get("audio_connected")),
+                timeout=10.0,
+                desc="controller disconnected mid-stream",
+            )
+            time.sleep(2.0)  # Let USB re-enumeration settle on Windows
+            _ = play_tone_on_dongle(3.0, rate=48000)
+            exp3 = int(round(3.0 * 44100)) * 4
+
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or "", ub500.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(
+                evaluate_audio_metrics(
+                    deltas,
+                    exp1 + exp2 + exp3,
+                    ax_report,
+                    ScenarioThresholds(min_usb_audio_ratio=0.90, min_bt_audio_ratio=0.80),
+                )
+            )
+            failures.extend(evaluate_controller_metrics(ub_report, 500.0, self.thresholds))
+            return failures, {"deltas": deltas, "ax210": ax_report, "ub500": ub_report}
+        finally:
+            ax210.stop()
+            ub500.stop()
+
+    def scenario_edge_ytmusic_long_ldac_soak(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_ytmusic_long_ldac_soak (20s broadband music + DelayReport + WebHID poll)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=180)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc", "all", duration=24.0, timeout=75.0, tag="yt_soak", send_delay_report=True
+        )
+        failures: list[str] = []
+        samples: list[dict[str, Any]] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+
+            def _on_poll(elapsed_s: float, _pcm_bytes: int) -> None:
+                try:
+                    with HidPort(self.args.device) as port:
+                        st = radio_state(port)
+                        metrics = read_audio_metrics(port)
+                    d = compute_radio_deltas(before, st)
+                    samples.append({"elapsed_s": round(elapsed_s, 1), **d, "peak_l": metrics.get("peak_l", metrics.get("peak_left", 0))})
+                except Exception as exc:
+                    failures.append(f"WebHID poll error at t={elapsed_s:.1f}s: {exc}")
+
+            _ = play_music_on_dongle(20.0, on_progress=_on_poll, progress_interval=1.0, rate=48000)
+            expected_bytes = int(round(20.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "samples": samples, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_ytmusic_track_skip_cycles(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_ytmusic_track_skip_cycles (3 x 7s broadband tracks w/ 0.5s pauses)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=182)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc", "all", duration=26.0, timeout=80.0, tag="yt_skip", send_delay_report=True
+        )
+        failures: list[str] = []
+        tracks: list[dict[str, Any]] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            expected_total = 0
+            for idx in range(1, 4):
+                b0 = read_radio_state_retry(self.args.device)
+                _ = play_music_on_dongle(7.0, rate=48000)
+                exp = int(round(7.0 * 44100)) * 4
+                b1 = read_radio_state_retry(self.args.device)
+                d = compute_radio_deltas(b0, b1)
+                expected_total += exp
+                tracks.append({"track": idx, "deltas": d})
+                if d["overflows"] > 0:
+                    failures.append(f"track {idx}: overflows={d['overflows']}")
+                if d["underflows"] > 0:
+                    failures.append(f"track {idx}: underflows={d['underflows']}")
+                if d["audio_errors"] > 0:
+                    failures.append(f"track {idx}: audio_errors={d['audio_errors']}")
+                if idx < 3:
+                    time.sleep(0.5)
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_total, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "tracks": tracks, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_ytmusic_rf_jitter_backpressure(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_ytmusic_rf_jitter_backpressure (15s broadband music + 40ms RF jitter/3s)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=184)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=18.0,
+            timeout=65.0,
+            tag="yt_jitter",
+            send_delay_report=True,
+            rx_jitter_ms=40.0,
+            rx_jitter_every=3.0,
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(15.0, rate=48000)
+            expected_bytes = int(round(15.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
     def run(self, scenarios: list[str]) -> list[ScenarioResult]:
         if self.args.uart_port:
             uart_log = Path(self.args.uart_log) if self.args.uart_log else None
@@ -990,7 +1476,12 @@ class HardwareTestRunner:
             self._ensure_clean_idle()
 
             for name in scenarios:
-                category = "reliability" if name in RELIABILITY_SCENARIOS else "stress"
+                if name in RELIABILITY_SCENARIOS:
+                    category = "reliability"
+                elif name in EDGE_SCENARIOS:
+                    category = "edge"
+                else:
+                    category = "stress"
                 uart_marker = self.uart.mark() if self.uart else 0
                 t0 = time.monotonic()
                 failures: list[str] = []
@@ -1035,7 +1526,7 @@ class HardwareTestRunner:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="auto" if os.name == "nt" else "/dev/hidraw0", help="M62 HID management device")
-    parser.add_argument("--suite", choices=("reliability", "stress", "all"), default="all", help="Test suite to run")
+    parser.add_argument("--suite", choices=("reliability", "edge", "stress", "all"), default="all", help="Test suite to run")
     parser.add_argument("--scenarios", nargs="+", help=f"Specific scenarios from: {', '.join(ALL_SCENARIOS)}")
     parser.add_argument("--cycles", type=int, default=3, help="Connect/disconnect cycles for reliability tests (default: 3)")
     parser.add_argument("--soak-duration", type=int, default=30, help="Soak duration in seconds for stress_coex_soak (default: 30)")

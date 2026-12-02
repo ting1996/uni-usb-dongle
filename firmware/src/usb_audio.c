@@ -33,6 +33,7 @@ static dongle_audio_stream_t pcm;
 static uint8_t storage[32768];
 _Static_assert((sizeof(storage) & (sizeof(storage) - 1U)) == 0U, "pcm storage must be a power of two");
 static volatile uint32_t received, sent, underflows, overflows, errors;
+static volatile uint64_t last_audio_rx_us;
 static volatile uint16_t peak_left, peak_right;
 static volatile uint32_t nonzero_packets;
 static dongle_audio_stream_t mic_pcm;
@@ -147,7 +148,11 @@ void dongle_usb_audio_mic_metrics(bool *open, bool *muted, uint16_t *peak,
 static DONGLE_TCM_CODE void ds_audio_received(uint8_t id, uint8_t ep, uint32_t size)
 {
     if (id != bus || ep != 0x02U || !ds_opened) return;
-    if (size > 0U && size <= 392U && (size % 8U) == 0U) {
+    if (size == 0U) {
+        if (usbd_ep_start_read(bus, 0x02U, ds_haptics_packet, 392U)) ++errors;
+        return;
+    }
+    if (size <= 392U && (size % 8U) == 0U) {
         const int16_t *src = (const int16_t *)ds_haptics_packet;
         const uint32_t total = size / sizeof(int16_t);
         const uint32_t cap = DONGLE_DS_AUDIO_ACCUM_SAMPLES * 4U;
@@ -186,7 +191,11 @@ static DONGLE_TCM_CODE void audio_received(uint8_t id, uint8_t ep, uint32_t size
     const bool ds_quad = dongle_usb_profile_has_dualsense_audio() &&
                          !dongle_usb_profile_dualsense_split_audio();
     if (ds_quad) {
-        if (size > 0U && size <= 392U && (size % 8U) == 0U) {
+        if (size == 0U) {
+            if (usbd_ep_start_read(bus, 3, packet, 392U)) ++errors;
+            return;
+        }
+        if (size <= 392U && (size % 8U) == 0U) {
             size_t stereo_bytes = 0U;
             uint16_t pkt_l = 0U;
             uint16_t pkt_r = 0U;
@@ -201,6 +210,7 @@ static DONGLE_TCM_CODE void audio_received(uint8_t id, uint8_t ep, uint32_t size
                 if (pkt_l > 0U || pkt_r > 0U) ++nonzero_packets;
                 dongle_audio_stream_write(&pcm, ds_stereo_scratch, stereo_bytes, &written);
                 received += written;
+                if (written > 0U) last_audio_rx_us = bflb_mtimer_get_time_us();
                 if (written < stereo_bytes) ++overflows;
                 if (haptics_changed) {
                     dongle_bluetooth_send_dualsense_audio_haptics(0U, motor_l, motor_r);
@@ -226,6 +236,7 @@ static DONGLE_TCM_CODE void audio_received(uint8_t id, uint8_t ep, uint32_t size
         if (pkt_peak > 0U) ++nonzero_packets;
         dongle_audio_stream_write(&pcm, packet, size, &written);
         received += written;
+        if (written > 0U) last_audio_rx_us = bflb_mtimer_get_time_us();
         if (written < size) ++overflows;
     } else ++errors;
     if (usbd_ep_start_read(bus, 3, packet, ds_quad ? 392U : 388U)) ++errors;
@@ -308,6 +319,7 @@ void usbd_audio_open(uint8_t id, uint8_t intf)
                 dongle_bluetooth_set_usb_sample_rate(48000U);
             }
         }
+        pcm_reset_pending = true;
         opened = true;
         if (usbd_ep_start_read(bus, 3, packet, ds_quad ? 392U : 388U)) ++errors;
         if (audio_task_handle != NULL) {
@@ -427,12 +439,12 @@ void dongle_usb_audio_event(uint8_t event)
 static void audio_task(void *unused)
 {
     (void)unused;
-    static int16_t usb_pcm[2048 * 2];
+    static int16_t usb_pcm[2304 * 2];
     static int16_t bt_pcm[1024 * 2];
     static uint8_t media_pdu[1024];
     bool enc_open = false;
     bool enc_ctrl_active = false;
-    uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_ovf_log_us = 0;
+    uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0;
     uint32_t last_ovf_logged = 0U;
     uint64_t usb_frac = 0ULL;
     for (;;) {
@@ -502,6 +514,7 @@ static void audio_task(void *unused)
                                          ctrl_active) == 0) {
                 enc_open = true;
                 enc_ctrl_active = ctrl_active;
+                last_quality_up_us = bflb_mtimer_get_time_us();
             } else {
                 enc_open = false;
                 ++errors;
@@ -527,7 +540,7 @@ static void audio_task(void *unused)
             usb_frac = 0ULL;
         }
         if (usb_frames == 0U) usb_frames = bt_frames;
-        if (usb_frames > 2048U) usb_frames = 2048U;
+        if (usb_frames > 2304U) usb_frames = 2304U;
         const size_t usb_bytes = usb_frames * 4U;
 
         uint64_t now = bflb_mtimer_get_time_us();
@@ -539,7 +552,9 @@ static void audio_task(void *unused)
                    (unsigned long)bt_rate, (unsigned)available, (unsigned long)errors);
         }
         if (!epoch) {
-            const size_t prebuf = (size_t)((usb_rate * 40ULL) / 1000ULL) * 4U;
+            size_t prebuf = (size_t)((usb_rate * 30ULL) / 1000ULL) * 4U;
+            const size_t max_prebuf = sizeof(storage) / 4U;
+            if (prebuf > max_prebuf) prebuf = max_prebuf;
             if (available < (prebuf > usb_bytes ? prebuf : usb_bytes)) {
                 vTaskDelay(1);
                 continue;
@@ -547,13 +562,19 @@ static void audio_task(void *unused)
             epoch = now;
             frames = 0;
         }
-        const size_t high_water = (size_t)((usb_rate * 80ULL) / 1000ULL) * 4U;
-        if (available < high_water && (now - epoch) * bt_rate < frames * 1000000ULL) {
+        size_t high_water = (size_t)((usb_rate * 50ULL) / 1000ULL) * 4U;
+        const size_t max_high_water = (sizeof(storage) * 3U) / 8U;
+        if (high_water > max_high_water) high_water = max_high_water;
+        const size_t low_water = (size_t)((usb_rate * 15ULL) / 1000ULL) * 4U;
+        if (available < high_water && now >= epoch &&
+            (now - epoch) * bt_rate < frames * 1000000ULL) {
             vTaskDelay(1);
             continue;
         }
         if (available < usb_bytes) {
-            ++underflows;
+            if (now - last_audio_rx_us <= 15000ULL) {
+                ++underflows;
+            }
             epoch = frames = 0;
             vTaskDelay(1);
             continue;
@@ -576,6 +597,7 @@ static void audio_task(void *unused)
             if (enc_rc == 0) {
                 int snd_rc = 0;
                 unsigned retries = 0U;
+                const uint64_t t_snd0 = bflb_mtimer_get_time_us();
                 if (pdu_len > 0U) {
                     for (unsigned attempt = 0U; attempt < 15U; ++attempt) {
                         snd_rc = dongle_bluetooth_send_a2dp_media(media_pdu, pdu_len);
@@ -588,12 +610,25 @@ static void audio_task(void *unused)
                         vTaskDelay(pdMS_TO_TICKS(1));
                     }
                 }
-                if (pdu_len > 0U && retries >= 4U && now - last_congestion_us >= 500000ULL) {
+                const uint32_t snd_dt = (uint32_t)(bflb_mtimer_get_time_us() - t_snd0);
+                if (pdu_len > 0U &&
+                    (retries >= 4U || snd_dt >= 8000U || available > (sizeof(storage) / 2U)) &&
+                    now - last_congestion_us >= 120000ULL) {
                     last_congestion_us = now;
+                    last_quality_up_us = now;
                     dongle_a2dp_encoder_on_tx_congestion();
+                } else if (!ctrl_active_now && pdu_len > 0U &&
+                           snd_rc >= 0 && retries == 0U && snd_dt < 4000U &&
+                           available < high_water &&
+                           now - last_congestion_us >= 5000000ULL &&
+                           now - last_quality_up_us >= 5000000ULL) {
+                    last_quality_up_us = now;
+                    dongle_a2dp_encoder_on_tx_healthy();
                 }
                 if (pdu_len > 0U && snd_rc < 0) {
-                    ++errors;
+                    if (playing && opened && snd_rc != -ENOTCONN) {
+                        ++errors;
+                    }
                 } else {
                     sent += (uint32_t)(bt_frames * 4U);
                 }
@@ -601,7 +636,11 @@ static void audio_task(void *unused)
                 ++errors;
             }
             frames += bt_frames;
-            if ((bflb_mtimer_get_time_us() - epoch) * bt_rate >
+            const uint64_t after_us = bflb_mtimer_get_time_us();
+            if (available < low_water && epoch + 200ULL < after_us) {
+                epoch += 200ULL;
+            }
+            if (after_us > epoch && (after_us - epoch) * bt_rate >
                 frames * 1000000ULL + (uint64_t)bt_rate * 60000ULL) {
                 epoch = frames = 0;
             }

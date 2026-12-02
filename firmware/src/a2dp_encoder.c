@@ -16,6 +16,7 @@ typedef struct {
     dongle_audio_codec_t codec;
     uint32_t sample_rate_hz;
     uint16_t media_mtu;
+    bool controller_active;
     uint16_t rtp_seq;
     uint32_t rtp_timestamp;
 
@@ -34,6 +35,7 @@ typedef struct {
         } aac;
         struct {
             HANDLE_LDAC_BT handle;
+            int eqmid;
             uint8_t stream_buf[1024];
         } ldac;
         struct {
@@ -66,6 +68,7 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
     enc_state->codec = codec;
     enc_state->sample_rate_hz = sample_rate_hz;
     enc_state->media_mtu = media_mtu;
+    enc_state->controller_active = controller_active;
 
     switch (codec) {
         case DONGLE_AUDIO_CODEC_SBC: {
@@ -99,9 +102,13 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
                 dongle_a2dp_encoder_close();
                 return -1;
             }
+            int target_br = controller_active ? 160000 : 256000;
+            if (media_mtu < 800U && target_br > 128000) {
+                target_br = 128000;
+            }
             AACENC_PARAM params = {
                 .sampleRate = (int)sample_rate_hz,
-                .bitRate = controller_active ? 160000 : 256000,
+                .bitRate = target_br,
                 .nChannels = 2,
                 .adtsUsed = VOAAC_RAWDATA,
             };
@@ -113,22 +120,25 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
             return 0;
         }
         case DONGLE_AUDIO_CODEC_LDAC: {
+            if (media_mtu < 679U) {
+                dongle_a2dp_encoder_close();
+                return -1;
+            }
             enc_state->u.ldac.handle = ldacBT_get_handle();
             if (enc_state->u.ldac.handle == NULL) {
                 dongle_a2dp_encoder_close();
                 return -1;
             }
             int ldac_mtu = (int)media_mtu;
-            if (ldac_mtu < 679) {
-                ldac_mtu = 679;
-            }
             if (ldac_mtu > (int)(sizeof(enc_state->u.ldac.stream_buf) - 13U)) {
                 ldac_mtu = (int)(sizeof(enc_state->u.ldac.stream_buf) - 13U);
             }
-            /* channel_mode 0x01 = LDACBT_CHANNEL_MODE_STEREO */
+            /* Start at SQ (606/660 kbps) to avoid startup TX buffer bursts; ABR
+             * caps at SQ so Theatre U / AX210 never hits HQ (909/990 kbps) overflows. */
+            enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
             if (ldacBT_init_handle_encode(enc_state->u.ldac.handle,
                                           ldac_mtu,
-                                          controller_active ? LDACBT_EQMID_SQ : LDACBT_EQMID_HQ,
+                                          LDACBT_EQMID_SQ,
                                           0x01,
                                           LDACBT_SMPL_FMT_S16,
                                           (int)sample_rate_hz) != 0) {
@@ -189,12 +199,15 @@ void dongle_a2dp_encoder_set_controller_active(bool controller_active)
     if (enc_state == NULL) {
         return;
     }
+    enc_state->controller_active = controller_active;
     switch (enc_state->codec) {
         case DONGLE_AUDIO_CODEC_LDAC:
             if (enc_state->u.ldac.handle != NULL) {
-                (void)ldacBT_set_eqmid(
-                    enc_state->u.ldac.handle,
-                    controller_active ? LDACBT_EQMID_SQ : LDACBT_EQMID_HQ);
+                /* Keep SQ (606/660 kbps) as ceiling even when controller disconnects. */
+                if (controller_active || enc_state->u.ldac.eqmid != LDACBT_EQMID_SQ) {
+                    enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
+                    (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
+                }
             }
             break;
         case DONGLE_AUDIO_CODEC_SBC:
@@ -224,9 +237,23 @@ void dongle_a2dp_encoder_on_tx_congestion(void)
         return;
     }
     if (enc_state->codec == DONGLE_AUDIO_CODEC_LDAC &&
-        enc_state->u.ldac.handle != NULL) {
-        (void)ldacBT_alter_eqmid_priority(enc_state->u.ldac.handle,
-                                          LDACBT_EQMID_INC_CONNECTION);
+        enc_state->u.ldac.handle != NULL &&
+        enc_state->u.ldac.eqmid != LDACBT_EQMID_MQ) {
+        enc_state->u.ldac.eqmid = LDACBT_EQMID_MQ;
+        (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_MQ);
+    }
+}
+
+void dongle_a2dp_encoder_on_tx_healthy(void)
+{
+    if (enc_state == NULL || enc_state->controller_active) {
+        return;
+    }
+    if (enc_state->codec == DONGLE_AUDIO_CODEC_LDAC &&
+        enc_state->u.ldac.handle != NULL &&
+        enc_state->u.ldac.eqmid != LDACBT_EQMID_SQ) {
+        enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
+        (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
     }
 }
 
@@ -283,10 +310,11 @@ int dongle_a2dp_encoder_encode(const int16_t *pcm_s16,
                 return -1;
             }
             const size_t n = dongle_a2dp_packetize_sbc(
-                out_pdu, out_capacity, enc_state->rtp_seq++, enc_state->rtp_timestamp,
+                out_pdu, out_capacity, enc_state->rtp_seq, enc_state->rtp_timestamp,
                 A2DP_ENCODER_SSRC, encoded_frames, enc_state->u.sbc.frames_buf, total_sbc);
+            if (n == 0U || n > enc_state->media_mtu) return -1;
+            ++enc_state->rtp_seq;
             enc_state->rtp_timestamp += (uint32_t)encoded_frames * 128U;
-            if (n == 0U) return -1;
             *out_len = n;
             return 0;
         }
@@ -309,11 +337,12 @@ int dongle_a2dp_encoder_encode(const int16_t *pcm_s16,
                 return -1;
             }
             const size_t n = dongle_a2dp_packetize_aac_latm(
-                out_pdu, out_capacity, enc_state->rtp_seq++, enc_state->rtp_timestamp,
+                out_pdu, out_capacity, enc_state->rtp_seq, enc_state->rtp_timestamp,
                 A2DP_ENCODER_SSRC, enc_state->sample_rate_hz,
                 enc_state->u.aac.raw_buf, out_buf.Length);
+            if (n == 0U || n > enc_state->media_mtu) return -1;
+            ++enc_state->rtp_seq;
             enc_state->rtp_timestamp += (uint32_t)num_frames;
-            if (n == 0U) return -1;
             *out_len = n;
             return 0;
         }
@@ -330,12 +359,13 @@ int dongle_a2dp_encoder_encode(const int16_t *pcm_s16,
             }
             if (stream_sz > 0 && frame_num > 0) {
                 const size_t n = dongle_a2dp_packetize_ldac(
-                    out_pdu, out_capacity, enc_state->rtp_seq++, enc_state->rtp_timestamp,
+                    out_pdu, out_capacity, enc_state->rtp_seq, enc_state->rtp_timestamp,
                     A2DP_ENCODER_SSRC, (uint8_t)frame_num,
                     enc_state->u.ldac.stream_buf, (size_t)stream_sz);
+                if (n == 0U || n > enc_state->media_mtu) return -1;
+                ++enc_state->rtp_seq;
                 enc_state->rtp_timestamp += (uint32_t)frame_num *
                     ((enc_state->sample_rate_hz >= 88200U) ? 256U : 128U);
-                if (n == 0U) return -1;
                 *out_len = n;
             }
             return 0;
@@ -368,7 +398,7 @@ int dongle_a2dp_encoder_encode(const int16_t *pcm_s16,
                     n = dongle_a2dp_packetize_aptx(
                         out_pdu, out_capacity, enc_state->u.aptx.encoded, written);
                 }
-                if (n == 0U) return -1;
+                if (n == 0U || n > enc_state->media_mtu) return -1;
                 *out_len = n;
             }
             return 0;
