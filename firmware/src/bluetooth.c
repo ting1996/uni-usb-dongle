@@ -505,6 +505,7 @@ static void trace_signal(const char *direction, struct bt_conn *conn, uint16_t c
     printf("\r\n");
 }
 #endif
+extern struct k_sem g_poll_sem;
 int __real_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
 int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
@@ -514,7 +515,7 @@ int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
     struct bt_conn *conn = NULL;
     uint16_t cid = 0U;
     uint16_t mtu = 0U;
-    bool tx_full = false;
+    bool is_br = false;
     taskENTER_CRITICAL();
     if (chan && chan->conn && chan->conn->state == BT_CONN_CONNECTED) {
         conn = bt_conn_ref(chan->conn);
@@ -522,23 +523,14 @@ int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
             const struct bt_l2cap_br_chan *br = (const struct bt_l2cap_br_chan *)chan;
             cid = br->tx.cid;
             mtu = br->tx.mtu;
-            /* SDK conn->tx_queue has depth 20 and blocks with portMAX_DELAY when full.
-             * Fail fast with -ENOBUFS before it can block audio_task or deadlock teardown. */
-            if (conn->tx_queue._queue.hdl == NULL ||
-                k_queue_get_cnt(&conn->tx_queue._queue) >= 16) {
-                tx_full = true;
-            }
+            is_br = true;
         }
     }
     taskEXIT_CRITICAL();
     if (!conn) {
         return -ENOTCONN;
     }
-    if (tx_full) {
-        bt_conn_unref(conn);
-        return -ENOBUFS;
-    }
-    if (conn->type == BT_CONN_TYPE_BR) {
+    if (is_br) {
         if (buf->len > mtu) {
             bt_conn_unref(conn);
             return -EMSGSIZE;
@@ -547,7 +539,28 @@ int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
         trace_signal("TX", conn, cid, buf);
 #endif
         const int sent_len = (int)buf->len;
-        bt_l2cap_send(conn, cid, buf);
+        struct bt_l2cap_hdr *hdr = net_buf_push(buf, sizeof(*hdr));
+        hdr->len = sys_cpu_to_le16((uint16_t)sent_len);
+        hdr->cid = sys_cpu_to_le16(cid);
+        void **tx_meta = (void **)net_buf_user_data(buf);
+        *tx_meta = NULL;
+
+        int rc = 0;
+        vTaskSuspendAll();
+        if (conn->state != BT_CONN_CONNECTED || conn->tx_queue._queue.hdl == NULL) {
+            rc = -ENOTCONN;
+        } else if (uxQueueMessagesWaiting((QueueHandle_t)conn->tx_queue._queue.hdl) >= 16U) {
+            rc = -ENOBUFS;
+        } else if (xQueueSend((QueueHandle_t)conn->tx_queue._queue.hdl, &buf, 0) != pdTRUE) {
+            rc = -ENOBUFS;
+        }
+        (void)xTaskResumeAll();
+        if (rc < 0) {
+            (void)net_buf_pull(buf, sizeof(*hdr));
+            bt_conn_unref(conn);
+            return rc;
+        }
+        k_sem_give(&g_poll_sem);
         bt_conn_unref(conn);
         return sent_len;
     }

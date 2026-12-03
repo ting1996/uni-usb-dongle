@@ -31,6 +31,7 @@ typedef struct {
             VO_AUDIO_CODECAPI api;
             VO_HANDLE handle;
             VO_MEM_OPERATOR mem_op;
+            int bitrate;
             uint8_t raw_buf[1536];
         } aac;
         struct {
@@ -48,6 +49,17 @@ typedef struct {
 } a2dp_encoder_state_t;
 
 static a2dp_encoder_state_t *enc_state;
+
+static int aac_target_bitrate(uint16_t media_mtu, bool controller_active)
+{
+    int target_br = controller_active ? 160000 : 256000;
+    if (media_mtu < 800U && target_br > 128000) {
+        target_br = 128000;
+    } else if (media_mtu < 960U && target_br > 192000) {
+        target_br = 192000;
+    }
+    return target_br;
+}
 
 int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
                              uint32_t sample_rate_hz,
@@ -102,10 +114,7 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
                 dongle_a2dp_encoder_close();
                 return -1;
             }
-            int target_br = controller_active ? 160000 : 256000;
-            if (media_mtu < 800U && target_br > 128000) {
-                target_br = 128000;
-            }
+            const int target_br = aac_target_bitrate(media_mtu, controller_active);
             AACENC_PARAM params = {
                 .sampleRate = (int)sample_rate_hz,
                 .bitRate = target_br,
@@ -117,6 +126,7 @@ int dongle_a2dp_encoder_open(dongle_audio_codec_t codec,
                 dongle_a2dp_encoder_close();
                 return -1;
             }
+            enc_state->u.aac.bitrate = target_br;
             return 0;
         }
         case DONGLE_AUDIO_CODEC_LDAC: {
@@ -216,14 +226,19 @@ void dongle_a2dp_encoder_set_controller_active(bool controller_active)
             break;
         case DONGLE_AUDIO_CODEC_AAC:
             if (enc_state->u.aac.handle != NULL) {
-                AACENC_PARAM params = {
-                    .sampleRate = (int)enc_state->sample_rate_hz,
-                    .bitRate = controller_active ? 160000 : 256000,
-                    .nChannels = 2,
-                    .adtsUsed = VOAAC_RAWDATA,
-                };
-                (void)enc_state->u.aac.api.SetParam(
-                    enc_state->u.aac.handle, VO_PID_AAC_ENCPARAM, &params);
+                const int target_br = aac_target_bitrate(enc_state->media_mtu, controller_active);
+                if (target_br != enc_state->u.aac.bitrate) {
+                    AACENC_PARAM params = {
+                        .sampleRate = (int)enc_state->sample_rate_hz,
+                        .bitRate = target_br,
+                        .nChannels = 2,
+                        .adtsUsed = VOAAC_RAWDATA,
+                    };
+                    if (enc_state->u.aac.api.SetParam(
+                            enc_state->u.aac.handle, VO_PID_AAC_ENCPARAM, &params) == VO_ERR_NONE) {
+                        enc_state->u.aac.bitrate = target_br;
+                    }
+                }
             }
             break;
         default:

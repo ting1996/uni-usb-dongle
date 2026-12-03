@@ -444,7 +444,7 @@ static void audio_task(void *unused)
     static uint8_t media_pdu[1024];
     bool enc_open = false;
     bool enc_ctrl_active = false;
-    uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0;
+    uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0, last_err_log_us = 0;
     uint32_t last_ovf_logged = 0U;
     uint64_t usb_frac = 0ULL;
     for (;;) {
@@ -463,6 +463,7 @@ static void audio_task(void *unused)
                 enc_open = false;
             }
             epoch = frames = 0;
+            usb_frac = 0ULL;
             vTaskSuspend(NULL);
             continue;
         }
@@ -484,6 +485,7 @@ static void audio_task(void *unused)
             pcm_reset_pending = false;
             taskEXIT_CRITICAL();
             epoch = frames = 0;
+            usb_frac = 0ULL;
         }
         size_t available = atomic_load_explicit(&pcm.write_cursor, memory_order_acquire) -
                            atomic_load_explicit(&pcm.read_cursor, memory_order_relaxed);
@@ -499,6 +501,7 @@ static void audio_task(void *unused)
                 enc_open = false;
             }
             epoch = frames = 0;
+            usb_frac = 0ULL;
             if (available) {
                 size_t discarded;
                 dongle_audio_stream_read(&pcm, (uint8_t *)usb_pcm, sizeof(usb_pcm), &discarded);
@@ -522,6 +525,7 @@ static void audio_task(void *unused)
                 continue;
             }
             epoch = frames = 0;
+            usb_frac = 0ULL;
         }
         const bool ctrl_active_now = (dongle_bluetooth_connected() & 0x03U) != 0U;
         if (ctrl_active_now != enc_ctrl_active) {
@@ -532,12 +536,11 @@ static void audio_task(void *unused)
         const uint32_t usb_rate = usb_sample_rate_hz;
         const size_t bt_frames = dongle_a2dp_encoder_frame_samples();
         size_t usb_frames = bt_frames;
+        uint64_t next_usb_frac = 0ULL;
         if (usb_rate != bt_rate) {
             const uint64_t num = usb_frac + (uint64_t)bt_frames * (uint64_t)usb_rate;
             usb_frames = (size_t)(num / bt_rate);
-            usb_frac = num % bt_rate;
-        } else {
-            usb_frac = 0ULL;
+            next_usb_frac = num % bt_rate;
         }
         if (usb_frames == 0U) usb_frames = bt_frames;
         if (usb_frames > 2304U) usb_frames = 2304U;
@@ -579,6 +582,7 @@ static void audio_task(void *unused)
                 ++underflows;
             }
             epoch = frames = 0;
+            usb_frac = 0ULL;
             vTaskDelay(1);
             continue;
         }
@@ -588,6 +592,7 @@ static void audio_task(void *unused)
             vTaskDelay(1);
             continue;
         }
+        usb_frac = next_usb_frac;
         if (playing && opened && n == usb_bytes) {
             const int16_t *src_pcm = usb_pcm;
             if (usb_rate != bt_rate) {
@@ -602,7 +607,7 @@ static void audio_task(void *unused)
                 unsigned retries = 0U;
                 const uint64_t t_snd0 = bflb_mtimer_get_time_us();
                 if (pdu_len > 0U) {
-                    for (unsigned attempt = 0U; attempt < 15U; ++attempt) {
+                    for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
                         snd_rc = dongle_bluetooth_send_a2dp_media(media_pdu, pdu_len);
                         if (snd_rc >= 0 ||
                             (snd_rc != -ENOMEM && snd_rc != -EAGAIN && snd_rc != -ENOBUFS) ||
@@ -610,6 +615,12 @@ static void audio_task(void *unused)
                             break;
                         }
                         ++retries;
+                        const size_t cur_avail =
+                            atomic_load_explicit(&pcm.write_cursor, memory_order_acquire) -
+                            atomic_load_explicit(&pcm.read_cursor, memory_order_relaxed);
+                        if (cur_avail > (sizeof(storage) * 7U) / 8U) {
+                            break;
+                        }
                         vTaskDelay(pdMS_TO_TICKS(1));
                     }
                 }
@@ -631,9 +642,17 @@ static void audio_task(void *unused)
                 if (pdu_len > 0U && snd_rc < 0) {
                     if (playing && opened && snd_rc != -ENOTCONN) {
                         ++errors;
+                        if (now - last_err_log_us >= 1000000ULL) {
+                            last_err_log_us = now;
+                            printf("[AUDIO] tx err=%d retries=%u len=%u avail=%u\r\n",
+                                   snd_rc, retries, (unsigned)pdu_len, (unsigned)available);
+                        }
                     }
                 } else {
                     sent += (uint32_t)(bt_frames * 4U);
+                    if (pdu_len > 0U && available >= high_water) {
+                        vTaskDelay(pdMS_TO_TICKS(2));
+                    }
                 }
             } else {
                 ++errors;
@@ -646,6 +665,7 @@ static void audio_task(void *unused)
             if (after_us > epoch && (after_us - epoch) * bt_rate >
                 frames * 1000000ULL + (uint64_t)bt_rate * 60000ULL) {
                 epoch = frames = 0;
+                usb_frac = 0ULL;
             }
         }
     }

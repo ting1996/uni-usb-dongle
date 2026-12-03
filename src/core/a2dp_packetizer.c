@@ -112,6 +112,8 @@ size_t dongle_a2dp_packetize_aac_latm(uint8_t *out, size_t capacity,
     }
 
     dongle_a2dp_write_rtp_header(out, seq, timestamp, ssrc, 96U);
+    /* RFC 3016 §4.1: M = 1 on the RTP packet containing the end of an AudioMuxElement. */
+    out[1] |= 0x80U;
 
     bitwriter_t bw = {
         .buf = &out[DONGLE_A2DP_RTP_HEADER_SIZE],

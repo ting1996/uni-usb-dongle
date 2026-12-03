@@ -52,7 +52,7 @@ static void test_aac_latm_packetizer(void)
     /* Header is 46 bits = 5 bytes + 6 bits, plus 2 bytes PayloadLengthInfo (255 + 45) = 62 bits -> 8 bytes?
      * 16 (streamMux/prog/layer) + 16 (AudioSpecificConfig) + 13 (frameLen/fullness/other/crc) + 16 (len=255,45) = 61 bits + 2400 bits = 2461 bits -> 308 bytes + 12 RTP = 320 bytes. */
     CHECK(n == 320U);
-    CHECK(pdu[0] == 0x80U && pdu[3] == 10U);
+    CHECK(pdu[0] == 0x80U && pdu[1] == (0x80U | 96U) && pdu[3] == 10U);
 }
 
 static void test_resampler(void)
