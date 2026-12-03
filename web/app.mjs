@@ -8,6 +8,7 @@ import {
   computeDeltaRate,
   encodeFrame,
   headphoneStatus,
+  ldacEqmidLabel,
   micCodecLabel,
   micSourceLabel,
   parseAudioMetrics,
@@ -781,13 +782,18 @@ function renderDiagnostics() {
       : liveRates.headphoneKbps !== null
         ? `${liveRates.headphoneKbps.toFixed(1)} kbps (${activeCodecLabel})`
         : `Measuring... (${activeCodecLabel})`;
-    audioCard.append(h3a, makeKvTable([
+    const audioRows = [
       ["Headphone Bitrate", bitrateText],
       ["USB RX / BT TX Bytes", `${radio.received} / ${radio.sent}`],
       ["Underflow / Overflow / Err", `${radio.underflows} / ${radio.overflows} / ${radio.errors}`],
       ["HFP SLC Ready / SCO Open", audio ? `${audio.hfpSlcReady} / ${audio.hfpScoOpen}` : "--"],
       ["HFP Wideband (mSBC)", audio ? String(audio.hfpMsbcActive) : "--"],
-    ]));
+    ];
+    if (audio && audio.lastTxError !== null) {
+      audioRows.push(["Last Audio TX Err", String(audio.lastTxError)]);
+      audioRows.push(["LDAC ABR Mode", ldacEqmidLabel(audio.ldacEqmid)]);
+    }
+    audioCard.append(h3a, makeKvTable(audioRows));
     elements.diagRadioBox.append(radioCard, audioCard);
   }
 

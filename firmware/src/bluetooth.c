@@ -1,5 +1,6 @@
 #include "dongle/bluetooth.h"
 #include "dongle/a2dp_codec.h"
+#include "dongle/a2dp_encoder.h"
 #include "dongle/a2dp_source.h"
 #include "dongle/dualsense.h"
 #include "dongle/dualsense_mic.h"
@@ -506,6 +507,46 @@ static void trace_signal(const char *direction, struct bt_conn *conn, uint16_t c
 }
 #endif
 extern struct k_sem g_poll_sem;
+void __real_k_timer_start(k_timer_t *timer, uint32_t timeout);
+void __real_k_timer_reset(k_timer_t *timer);
+void __real_k_timer_stop(k_timer_t *timer);
+void __real_k_timer_delete(k_timer_t *timer);
+bool __real_k_timer_is_active(k_timer_t *timer);
+void __wrap_k_timer_start(k_timer_t *timer, uint32_t timeout)
+{
+    if (timer == NULL || timer->timer.hdl == NULL) {
+        return;
+    }
+    __real_k_timer_start(timer, timeout);
+}
+void __wrap_k_timer_reset(k_timer_t *timer)
+{
+    if (timer == NULL || timer->timer.hdl == NULL) {
+        return;
+    }
+    __real_k_timer_reset(timer);
+}
+void __wrap_k_timer_stop(k_timer_t *timer)
+{
+    if (timer == NULL || timer->timer.hdl == NULL) {
+        return;
+    }
+    __real_k_timer_stop(timer);
+}
+void __wrap_k_timer_delete(k_timer_t *timer)
+{
+    if (timer == NULL || timer->timer.hdl == NULL) {
+        return;
+    }
+    __real_k_timer_delete(timer);
+}
+bool __wrap_k_timer_is_active(k_timer_t *timer)
+{
+    if (timer == NULL || timer->timer.hdl == NULL) {
+        return false;
+    }
+    return __real_k_timer_is_active(timer);
+}
 int __real_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf);
 int __wrap_bt_l2cap_chan_send(struct bt_l2cap_chan *chan, struct net_buf *buf)
 {
@@ -1229,7 +1270,9 @@ static void a2dp_close_media_cb(void *user)
         (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
     }
     a2dp_media_open = false;
-    if (a2dp_media_chan.chan.conn) {
+    if (a2dp_media_chan.chan.conn != NULL &&
+        a2dp_media_chan.chan.conn->state == BT_CONN_CONNECTED &&
+        a2dp_media_chan.chan.state == BT_L2CAP_CONNECTED) {
         chan = &a2dp_media_chan.chan;
     }
     if (a2dp_media_lock != NULL) {
@@ -2432,7 +2475,7 @@ void dongle_bluetooth_removed(const uint8_t address[6])
     operation_t op = {.command = 0x1b}; memcpy(op.address, address, 6);
     if (operations) xQueueSend(operations, &op, 0);
 }
-void dongle_bluetooth_audio_metrics(uint8_t out[12])
+void dongle_bluetooth_audio_metrics(uint8_t out[DONGLE_AUDIO_METRICS_PAYLOAD_SIZE])
 {
     uint16_t peak_l = 0U;
     uint16_t peak_r = 0U;
@@ -2467,6 +2510,8 @@ void dongle_bluetooth_audio_metrics(uint8_t out[12])
     }
     taskEXIT_CRITICAL();
     out[11] = link_roles;
+    out[12] = dongle_usb_audio_last_tx_error();
+    out[13] = dongle_a2dp_encoder_ldac_eqmid();
 }
 int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
 {

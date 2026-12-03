@@ -33,6 +33,7 @@ static dongle_audio_stream_t pcm;
 static uint8_t storage[32768];
 _Static_assert((sizeof(storage) & (sizeof(storage) - 1U)) == 0U, "pcm storage must be a power of two");
 static volatile uint32_t received, sent, underflows, overflows, errors;
+static volatile uint8_t last_tx_error;
 static volatile uint64_t last_audio_rx_us;
 static volatile uint16_t peak_left, peak_right;
 static volatile uint32_t nonzero_packets;
@@ -77,6 +78,7 @@ void dongle_usb_audio_streaming(bool active, uint8_t codec, uint32_t rate_hz, ui
         bt_codec = codec;
         bt_sample_rate_hz = rate_hz ? rate_hz : 44100U;
         bt_media_mtu = media_mtu ? media_mtu : 672U;
+        last_tx_error = 0U;
         encoder_reset_pending = true;
     }
     playing = active;
@@ -113,6 +115,10 @@ void dongle_usb_audio_diagnostics(uint8_t out[20])
 {
     put32(out, received); put32(out+4, sent); put32(out+8, underflows);
     put32(out+12, overflows); put32(out+16, errors);
+}
+uint8_t dongle_usb_audio_last_tx_error(void)
+{
+    return last_tx_error;
 }
 void dongle_usb_audio_metrics(uint16_t *out_peak_l, uint16_t *out_peak_r,
                               uint32_t *out_nonzero_packets)
@@ -445,6 +451,7 @@ static void audio_task(void *unused)
     bool enc_open = false;
     bool enc_ctrl_active = false;
     uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0, last_err_log_us = 0;
+    uint64_t quality_up_interval_us = 10000000ULL;
     uint32_t last_ovf_logged = 0U;
     uint64_t usb_frac = 0ULL;
     for (;;) {
@@ -517,6 +524,7 @@ static void audio_task(void *unused)
                                          ctrl_active) == 0) {
                 enc_open = true;
                 enc_ctrl_active = ctrl_active;
+                quality_up_interval_us = 10000000ULL;
                 last_quality_up_us = bflb_mtimer_get_time_us();
             } else {
                 enc_open = false;
@@ -607,7 +615,7 @@ static void audio_task(void *unused)
                 unsigned retries = 0U;
                 const uint64_t t_snd0 = bflb_mtimer_get_time_us();
                 if (pdu_len > 0U) {
-                    for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
+                    for (unsigned attempt = 0U; attempt < 120U; ++attempt) {
                         snd_rc = dongle_bluetooth_send_a2dp_media(media_pdu, pdu_len);
                         if (snd_rc >= 0 ||
                             (snd_rc != -ENOMEM && snd_rc != -EAGAIN && snd_rc != -ENOBUFS) ||
@@ -618,7 +626,7 @@ static void audio_task(void *unused)
                         const size_t cur_avail =
                             atomic_load_explicit(&pcm.write_cursor, memory_order_acquire) -
                             atomic_load_explicit(&pcm.read_cursor, memory_order_relaxed);
-                        if (cur_avail > (sizeof(storage) * 7U) / 8U) {
+                        if (retries >= 6U && cur_avail > (sizeof(storage) * 15U) / 16U) {
                             break;
                         }
                         vTaskDelay(pdMS_TO_TICKS(1));
@@ -627,20 +635,34 @@ static void audio_task(void *unused)
                 const uint32_t snd_dt = (uint32_t)(bflb_mtimer_get_time_us() - t_snd0);
                 if (pdu_len > 0U &&
                     (retries >= 4U || snd_dt >= 8000U || available > (sizeof(storage) / 2U)) &&
-                    now - last_congestion_us >= 120000ULL) {
+                    now - last_congestion_us >= 250000ULL) {
                     last_congestion_us = now;
                     last_quality_up_us = now;
+                    if (quality_up_interval_us < 60000000ULL) {
+                        quality_up_interval_us *= 2ULL;
+                        if (quality_up_interval_us > 60000000ULL) {
+                            quality_up_interval_us = 60000000ULL;
+                        }
+                    }
                     dongle_a2dp_encoder_on_tx_congestion();
                 } else if (!ctrl_active_now && pdu_len > 0U &&
                            snd_rc >= 0 && retries == 0U && snd_dt < 4000U &&
                            available < high_water &&
-                           now - last_congestion_us >= 5000000ULL &&
-                           now - last_quality_up_us >= 5000000ULL) {
+                           now - last_congestion_us >= quality_up_interval_us &&
+                           now - last_quality_up_us >= quality_up_interval_us) {
                     last_quality_up_us = now;
                     dongle_a2dp_encoder_on_tx_healthy();
+                    if (now - last_congestion_us >= 60000000ULL &&
+                        quality_up_interval_us > 10000000ULL) {
+                        quality_up_interval_us /= 2ULL;
+                        if (quality_up_interval_us < 10000000ULL) {
+                            quality_up_interval_us = 10000000ULL;
+                        }
+                    }
                 }
                 if (pdu_len > 0U && snd_rc < 0) {
                     if (playing && opened && snd_rc != -ENOTCONN) {
+                        last_tx_error = (uint8_t)(-snd_rc);
                         ++errors;
                         if (now - last_err_log_us >= 1000000ULL) {
                             last_err_log_us = now;

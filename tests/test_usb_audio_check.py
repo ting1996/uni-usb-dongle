@@ -95,6 +95,15 @@ class UsbAudioCheckTests(unittest.TestCase):
         self.assertEqual(metrics["hfp_sco_open"], True)
         self.assertEqual(metrics["hfp_msbc_active"], True)
         self.assertEqual(metrics["link_roles"], 0x05)
+        self.assertIsNone(metrics["last_tx_error"])
+        self.assertIsNone(metrics["ldac_eqmid"])
+
+        ext_payload = bytearray(payload)
+        ext_payload.extend([105, 3])
+        with mock.patch.object(usb_audio_check, "_request", return_value=bytes(ext_payload)):
+            ext_metrics = usb_audio_check.read_audio_metrics(None)
+        self.assertEqual(ext_metrics["last_tx_error"], 105)
+        self.assertEqual(ext_metrics["ldac_eqmid"], 3)
 
 
 if __name__ == "__main__":

@@ -213,8 +213,8 @@ void dongle_a2dp_encoder_set_controller_active(bool controller_active)
     switch (enc_state->codec) {
         case DONGLE_AUDIO_CODEC_LDAC:
             if (enc_state->u.ldac.handle != NULL) {
-                /* Keep SQ (606/660 kbps) as ceiling even when controller disconnects. */
-                if (controller_active || enc_state->u.ldac.eqmid != LDACBT_EQMID_SQ) {
+                /* Never exceed SQ (606/660 kbps) when controller state changes. */
+                if (enc_state->u.ldac.eqmid == LDACBT_EQMID_HQ) {
                     enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
                     (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
                 }
@@ -252,10 +252,12 @@ void dongle_a2dp_encoder_on_tx_congestion(void)
         return;
     }
     if (enc_state->codec == DONGLE_AUDIO_CODEC_LDAC &&
-        enc_state->u.ldac.handle != NULL &&
-        enc_state->u.ldac.eqmid != LDACBT_EQMID_MQ) {
-        enc_state->u.ldac.eqmid = LDACBT_EQMID_MQ;
-        (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_MQ);
+        enc_state->u.ldac.handle != NULL) {
+        (void)ldacBT_alter_eqmid_priority(enc_state->u.ldac.handle, LDACBT_EQMID_INC_CONNECTION);
+        const int cur = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+        if (cur >= 0) {
+            enc_state->u.ldac.eqmid = cur;
+        }
     }
 }
 
@@ -265,11 +267,34 @@ void dongle_a2dp_encoder_on_tx_healthy(void)
         return;
     }
     if (enc_state->codec == DONGLE_AUDIO_CODEC_LDAC &&
-        enc_state->u.ldac.handle != NULL &&
-        enc_state->u.ldac.eqmid != LDACBT_EQMID_SQ) {
-        enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
-        (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
+        enc_state->u.ldac.handle != NULL) {
+        if (enc_state->u.ldac.eqmid == LDACBT_EQMID_HQ) {
+            enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
+            (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
+            return;
+        }
+        if (enc_state->u.ldac.eqmid != LDACBT_EQMID_SQ) {
+            (void)ldacBT_alter_eqmid_priority(enc_state->u.ldac.handle, LDACBT_EQMID_INC_QUALITY);
+            const int cur = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+            if (cur == LDACBT_EQMID_HQ) {
+                enc_state->u.ldac.eqmid = LDACBT_EQMID_SQ;
+                (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_SQ);
+            } else if (cur >= 0) {
+                enc_state->u.ldac.eqmid = cur;
+            }
+        }
     }
+}
+
+uint8_t dongle_a2dp_encoder_ldac_eqmid(void)
+{
+    if (enc_state == NULL ||
+        enc_state->codec != DONGLE_AUDIO_CODEC_LDAC ||
+        enc_state->u.ldac.handle == NULL ||
+        enc_state->u.ldac.eqmid < 0) {
+        return 0xFFU;
+    }
+    return (uint8_t)enc_state->u.ldac.eqmid;
 }
 
 size_t dongle_a2dp_encoder_frame_samples(void)

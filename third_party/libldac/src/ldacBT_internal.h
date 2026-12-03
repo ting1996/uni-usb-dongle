@@ -31,7 +31,7 @@ extern "C" {
 #define DECLFUNC static
 
 /* Limit for alter EQMID process */
-#define LDACBT_LIMIT_ALTER_EQMID_PRIORITY LDACBT_EQMID_MQ
+#define LDACBT_LIMIT_ALTER_EQMID_PRIORITY LDACBT_EQMID_Q3
 
 
 #include "ldaclib.h"

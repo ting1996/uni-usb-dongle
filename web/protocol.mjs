@@ -250,8 +250,24 @@ export function parseProfileState(bytes) {
   };
 }
 
+export function ldacEqmidLabel(eqmid) {
+  if (eqmid === null || eqmid === undefined || eqmid === 0xff) {
+    return "N/A";
+  }
+  return ({
+    0: "HQ (990k)",
+    1: "SQ (660k)",
+    2: "MQ (330k)",
+    3: "Q0 (492k)",
+    4: "Q1 (396k)",
+    5: "Q2 (282k)",
+    6: "Q3 (246k)",
+  })[eqmid] || `EQMID ${eqmid}`;
+}
+
 export function parseAudioMetrics(bytes) {
-  if (!(bytes instanceof Uint8Array) || bytes.length !== 12 || bytes[0] !== STATUS.ok) {
+  if (!(bytes instanceof Uint8Array) || (bytes.length !== 12 && bytes.length < 14) ||
+      bytes[0] !== STATUS.ok) {
     throw new TypeError("Invalid audio metrics");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -265,6 +281,8 @@ export function parseAudioMetrics(bytes) {
     peakRight: view.getUint16(5, true),
     nonzeroPackets: view.getUint32(7, true),
     linkRoles: bytes[11],
+    lastTxError: bytes.length >= 14 ? bytes[12] : null,
+    ldacEqmid: bytes.length >= 14 ? bytes[13] : null,
   };
 }
 

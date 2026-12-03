@@ -108,7 +108,17 @@ test("Profile state and audio metrics commands decode firmware payloads", () => 
     peakRight: 7950,
     nonzeroPackets: 1234,
     linkRoles: 0x05,
+    lastTxError: null,
+    ldacEqmid: null,
   });
+  const extMetricsBytes = new Uint8Array(14);
+  extMetricsBytes.set(metricsBytes);
+  extMetricsBytes[12] = 105;
+  extMetricsBytes[13] = 3;
+  const extMetrics = parseAudioMetrics(extMetricsBytes);
+  assert.equal(extMetrics.lastTxError, 105);
+  assert.equal(extMetrics.ldacEqmid, 3);
+  assert.throws(() => parseAudioMetrics(new Uint8Array(13)));
   metricsBytes[0] = 2;
   assert.throws(() => parseAudioMetrics(metricsBytes));
 });

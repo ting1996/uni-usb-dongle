@@ -20,7 +20,7 @@ void dongle_bluetooth_removed(const uint8_t address[6]);
 uint8_t dongle_bluetooth_remove_audio(void);
 void dongle_bluetooth_disconnect_address(const uint8_t address[6]);
 void dongle_bluetooth_storage_bind(dongle_settings_store_t *store);
-void dongle_bluetooth_audio_metrics(uint8_t out[12]);
+void dongle_bluetooth_audio_metrics(uint8_t out[14]);
 void dongle_bluetooth_local_address(uint8_t out[6]);
 size_t dongle_bluetooth_dualsense_feature(
     uint8_t slot, uint8_t report_id, uint8_t *out, size_t capacity);

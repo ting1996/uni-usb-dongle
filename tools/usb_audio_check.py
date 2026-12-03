@@ -165,7 +165,7 @@ def read_audio_metrics(port, sequence=450, timeout=3.0):
     data = _request(port, usb_hid_check.CMD_GET_AUDIO_METRICS, sequence, b"", timeout)
     if data and data[0] in (2, 8):
         return None
-    if len(data) != 12 or data[0] != 0:
+    if (len(data) != 12 and len(data) < 14) or data[0] != 0:
         raise ValueError(f"invalid audio metrics response: {data.hex()}")
     peak_l, peak_r, nonzero_packets = struct.unpack_from("<HHI", data, 3)
     return {
@@ -178,6 +178,8 @@ def read_audio_metrics(port, sequence=450, timeout=3.0):
         "peak_r": peak_r,
         "nonzero_packets": nonzero_packets,
         "link_roles": data[11],
+        "last_tx_error": data[12] if len(data) >= 14 else None,
+        "ldac_eqmid": data[13] if len(data) >= 14 else None,
     }
 
 

@@ -24,6 +24,8 @@ void dongle_a2dp_encoder_on_tx_congestion(void);
 
 void dongle_a2dp_encoder_on_tx_healthy(void);
 
+uint8_t dongle_a2dp_encoder_ldac_eqmid(void);
+
 /* Number of stereo PCM frames expected per dongle_a2dp_encoder_encode() call. */
 size_t dongle_a2dp_encoder_frame_samples(void);
 
