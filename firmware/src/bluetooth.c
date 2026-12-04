@@ -176,7 +176,7 @@ static volatile uint8_t audio_state, audio_error_stage, audio_error;
 static uint8_t audio_target[6];
 static volatile bool restore_page_scan;
 static volatile bool page_scan_activity_dirty;
-static volatile bool a2dp_sig_open, a2dp_media_open, a2dp_reconfig_pending, a2dp_ldac_mtu_blocked;
+static volatile bool a2dp_sig_open, a2dp_sig_connecting, a2dp_media_open, a2dp_media_connecting, a2dp_reconfig_pending, a2dp_ldac_mtu_blocked;
 static SemaphoreHandle_t a2dp_media_lock;
 /* Explicitly armed diagnostic capture, read back over management HID. */
 static uint8_t media_capture[1024];
@@ -440,16 +440,19 @@ static struct bt_rfcomm_dlc_ops hfp_dlc_ops = {
 
 static int hfp_server_accept(struct bt_conn *conn, struct bt_rfcomm_dlc **dlc)
 {
+    taskENTER_CRITICAL();
     peer_t *p = find_peer(conn);
     if (!p || !p->role || hfp_dlc_connected || hfp_dlc_connecting) {
+        taskEXIT_CRITICAL();
         return -EACCES;
     }
+    hfp_dlc_connecting = true;
+    hfp_acl_conn = conn;
+    taskEXIT_CRITICAL();
     memset(&hfp_dlc, 0, sizeof(hfp_dlc));
     hfp_dlc.ops = &hfp_dlc_ops;
     hfp_dlc.mtu = 127U;
     hfp_dlc.required_sec_level = BT_SECURITY_L2;
-    hfp_dlc_connecting = true;
-    hfp_acl_conn = conn;
     *dlc = &hfp_dlc;
     return 0;
 }
@@ -934,39 +937,82 @@ static void connected(struct bt_conn *conn, uint8_t err)
         return;
     }
     if (conn->type != BT_CONN_TYPE_BR) return;
+#if defined(BFLB_BREDR_PATCH_FIX_BREDR_CONN_REF_AFTER_ROLE_SWITCH)
+    if (err && conn->role == BT_HCI_ROLE_MASTER &&
+        !atomic_test_bit(conn->flags, BT_CONN_BR_INITIAL_MASTER)) {
+        /* SDK notify_connected() checks conn->role instead of
+         * BT_CONN_BR_INITIAL_MASTER on failed connects; balance its extra unref. */
+        (void)bt_conn_ref(conn);
+    }
+#endif
     struct bt_conn_info info;
     if (bt_conn_get_info(conn, &info)) return;
     uint8_t host_addr[6];
     address_out(host_addr, info.br.dst);
-    peer_t *p = peer_address(info.br.dst);
     restore_page_scan = true;
+    const TickType_t now = xTaskGetTickCount();
+    const bool blocked = is_host_addr_blocked(host_addr);
+    bool reject_unknown = false;
+    bool audio_fail = false;
+    uint8_t link_role = 0U;
+
+    taskENTER_CRITICAL();
+    peer_t *p = peer_address(info.br.dst);
     bool outgoing = p && p->connecting;
     if (p) {
         p->connecting = false;
-        p->retry_at = xTaskGetTickCount() +
+        p->retry_at = now +
             pdMS_TO_TICKS(err ? next_retry_delay_ms(p) : 10000U);
     }
-    if (err) { last_error = err; if (p) { if (p->role) audio_failure(1, err); if (p->conn) bt_conn_unref(p->conn); p->conn = NULL; } return; }
+    if (err) {
+        last_error = err;
+        if (p) {
+            if (p->role) {
+                audio_fail = true;
+            }
+            if (p->conn) {
+                bt_conn_unref(p->conn);
+                p->conn = NULL;
+            }
+        }
+        taskEXIT_CRITICAL();
+        if (audio_fail) {
+            audio_failure(1, err);
+        }
+        return;
+    }
     if (p) { p->retry_backoff_exp = 0U; }
-    if (is_host_addr_blocked(host_addr)) {
+    if (blocked) {
         if (p) { p->saved = false; p->reconnect = false; }
+        taskEXIT_CRITICAL();
         bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
         return;
     }
-    if (!p || (!p->saved && !p->reconnect)) { bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN); return; }
-    if (!p->conn) p->conn = bt_conn_ref(conn);
-    p->rtp_packets = p->rtp_samples = 0;
-    p->outgoing = outgoing;
-    p->conn_at = xTaskGetTickCount();
-    p->auth_at = 0;
-    p->l2cap_fallback_tried = false;
-    last_error = 0;
-    p->security_pending = true;
-    /* Request the central role before authentication so it cannot collide
-     * with the security LMP transaction; see manage_role(). */
-    p->role_stage = 1; p->role_deadline = xTaskGetTickCount();
-    if (p->role) { page_scan_activity_dirty = true; audio_state = 2; audio_error = audio_error_stage = 0; }
-    printf("[RADIO] ACL connected role=%u link=%s\r\n", p->role,
+    if (!p || (!p->saved && !p->reconnect)) {
+        reject_unknown = true;
+    } else {
+        if (!p->conn) p->conn = bt_conn_ref(conn);
+        p->rtp_packets = p->rtp_samples = 0;
+        p->outgoing = outgoing;
+        p->conn_at = now;
+        p->auth_at = 0;
+        p->audio_poll_at = now;
+        p->l2cap_fallback_tried = false;
+        last_error = 0;
+        p->security_pending = true;
+        /* Request the central role before authentication so it cannot collide
+         * with the security LMP transaction; see manage_role(). */
+        p->role_stage = 1; p->role_deadline = now;
+        if (p->role) { page_scan_activity_dirty = true; audio_state = 2; audio_error = audio_error_stage = 0; }
+        link_role = p->role;
+    }
+    taskEXIT_CRITICAL();
+
+    if (reject_unknown) {
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        return;
+    }
+    printf("[RADIO] ACL connected role=%u link=%s\r\n", link_role,
            conn->role == BT_HCI_ROLE_MASTER ? "central" : "peripheral");
 }
 static void disconnected(struct bt_conn *conn, uint8_t reason)
@@ -1012,6 +1058,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
         sco_msbc_active = false;
         a2dp_suspended_for_mic = false;
         a2dp_reconfig_pending = false;
+        a2dp_sig_connecting = false;
+        a2dp_media_connecting = false;
         a2dp_ldac_mtu_blocked = false;
         dongle_mic_pipeline_set_hfp_state(false, false, false);
         dongle_usb_audio_streaming(false, 0U, 44100U, 672U);
@@ -1247,7 +1295,14 @@ static int a2dp_open_media_cb(void *user)
     if (a2dp_media_lock != NULL) {
         (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
     }
-    if (a2dp_media_chan.chan.conn != NULL) {
+    taskENTER_CRITICAL();
+    const bool can_open = !a2dp_media_open && !a2dp_media_connecting &&
+                          a2dp_media_chan.chan.conn == NULL;
+    if (can_open) {
+        a2dp_media_connecting = true;
+    }
+    taskEXIT_CRITICAL();
+    if (!can_open) {
         if (a2dp_media_lock != NULL) {
             xSemaphoreGive(a2dp_media_lock);
         }
@@ -1259,7 +1314,11 @@ static int a2dp_open_media_cb(void *user)
     if (a2dp_media_lock != NULL) {
         xSemaphoreGive(a2dp_media_lock);
     }
-    return bt_l2cap_chan_connect(a2dp_acl_conn, &a2dp_media_chan.chan, 0x0019U);
+    const int err = bt_l2cap_chan_connect(a2dp_acl_conn, &a2dp_media_chan.chan, 0x0019U);
+    if (err < 0) {
+        a2dp_media_connecting = false;
+    }
+    return err;
 }
 
 static void a2dp_close_media_cb(void *user)
@@ -1335,6 +1394,7 @@ static void a2dp_on_error_cb(void *user, uint8_t signal_id, uint8_t error_code)
 static void a2dp_sig_connected(struct bt_l2cap_chan *chan)
 {
     peer_t *p = find_peer(chan->conn);
+    a2dp_sig_connecting = false;
     a2dp_sig_open = true;
     a2dp_acl_conn = chan->conn;
     if (p && p->role) {
@@ -1359,7 +1419,9 @@ static void a2dp_sig_disconnected(struct bt_l2cap_chan *chan)
         (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
     }
     a2dp_sig_open = false;
+    a2dp_sig_connecting = false;
     a2dp_media_open = false;
+    a2dp_media_connecting = false;
     a2dp_reconfig_pending = false;
     a2dp_ldac_mtu_blocked = false;
     a2dp_acl_conn = NULL;
@@ -1389,6 +1451,7 @@ static int a2dp_sig_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
 static void a2dp_media_connected(struct bt_l2cap_chan *chan)
 {
     peer_t *p = find_peer(chan ? chan->conn : NULL);
+    a2dp_media_connecting = false;
     a2dp_media_open = true;
     (void)dongle_a2dp_source_media_connected(&a2dp_src);
     if (p && p->role && a2dp_src.state == DONGLE_A2DP_STATE_OPEN) {
@@ -1404,6 +1467,7 @@ static void a2dp_media_disconnected(struct bt_l2cap_chan *chan)
         (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
     }
     a2dp_media_open = false;
+    a2dp_media_connecting = false;
     a2dp_active_codec = 0xFFU;
     if (a2dp_media_lock != NULL) {
         xSemaphoreGive(a2dp_media_lock);
@@ -1439,17 +1503,31 @@ static int avdtp_l2cap_accept(struct bt_conn *conn, struct bt_l2cap_chan **chan)
     if (!p || !p->role) {
         return -EACCES;
     }
-    if (!a2dp_sig_open && !a2dp_sig_chan.chan.conn) {
+    taskENTER_CRITICAL();
+    const bool accept_sig = !a2dp_sig_open && !a2dp_sig_connecting &&
+                            !a2dp_sig_chan.chan.conn;
+    if (accept_sig) {
+        a2dp_sig_connecting = true;
+    }
+    taskEXIT_CRITICAL();
+    if (accept_sig) {
         memset(&a2dp_sig_chan, 0, sizeof(a2dp_sig_chan));
         a2dp_sig_chan.chan.ops = &a2dp_sig_ops;
         a2dp_sig_chan.rx.mtu = 672U;
         *chan = &a2dp_sig_chan.chan;
         return 0;
     }
-    if (a2dp_sig_open && !a2dp_media_open && !a2dp_media_chan.chan.conn) {
-        if (a2dp_media_lock != NULL) {
-            (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
-        }
+    if (a2dp_media_lock != NULL) {
+        (void)xSemaphoreTake(a2dp_media_lock, portMAX_DELAY);
+    }
+    taskENTER_CRITICAL();
+    const bool accept_media = a2dp_sig_open && !a2dp_media_open &&
+                              !a2dp_media_connecting && !a2dp_media_chan.chan.conn;
+    if (accept_media) {
+        a2dp_media_connecting = true;
+    }
+    taskEXIT_CRITICAL();
+    if (accept_media) {
         memset(&a2dp_media_chan, 0, sizeof(a2dp_media_chan));
         a2dp_media_chan.chan.ops = &a2dp_media_ops;
         a2dp_media_chan.rx.mtu = 1008U;
@@ -1458,6 +1536,9 @@ static int avdtp_l2cap_accept(struct bt_conn *conn, struct bt_l2cap_chan **chan)
         }
         *chan = &a2dp_media_chan.chan;
         return 0;
+    }
+    if (a2dp_media_lock != NULL) {
+        xSemaphoreGive(a2dp_media_lock);
     }
     return -ENOMEM;
 }
@@ -1505,25 +1586,76 @@ static void start_connection(operation_t *op, bool is_retry)
     if (is_audio) { memcpy(audio_target, op->address, 6); audio_state = 1; audio_error = audio_error_stage = 0; }
     bt_addr_t address;
     for (unsigned i = 0; i < 6; ++i) address.val[i] = op->address[5-i];
+
+    bool busy_or_connected = false;
+    bool already_open = false;
+    uint8_t cur_audio_state = 0U;
+    taskENTER_CRITICAL();
     peer_t *p = peer_address(&address);
     if (!p) for (unsigned i = 0; i < PEERS; ++i)
         if (!peers[i].conn && !peers[i].connecting &&
             !peers[i].control.chan.conn && !peers[i].interrupt.chan.conn) { p = &peers[i]; break; }
-    if (!p) { last_error = EBUSY; if (is_audio) audio_failure(1, EBUSY); return; }
-    if (p->conn || p->connecting) {
+    if (!p) {
+        last_error = EBUSY;
+        busy_or_connected = true;
+    } else if (p->conn || p->connecting) {
+        already_open = true;
         if (is_audio && p->role) {
-            audio_state = p->connecting ? 1 : dongle_usb_audio_is_streaming() ? 5 : p->audio_connected ? 4 : p->authenticated ? 3 : 2;
+            cur_audio_state = p->connecting ? 1 : dongle_usb_audio_is_streaming() ? 5 : p->audio_connected ? 4 : p->authenticated ? 3 : 2;
             if (!dongle_usb_audio_is_streaming()) p->audio_start_requested = false;
-        } else last_error = EBUSY;
+        } else {
+            last_error = EBUSY;
+        }
+    } else if (p->control.chan.conn || p->interrupt.chan.conn) {
+        last_error = EBUSY;
+        busy_or_connected = true;
+    } else {
+        /* The controller has one paging procedure. Do not overlap outgoing pages
+         * or restore page scan while another peer is still connecting. */
+        for (unsigned i = 0; i < PEERS; ++i) {
+            if (peers[i].connecting) {
+                last_error = EBUSY;
+                busy_or_connected = true;
+                break;
+            }
+        }
+    }
+    taskEXIT_CRITICAL();
+
+    if (already_open) {
+        if (is_audio && cur_audio_state != 0U) {
+            audio_state = cur_audio_state;
+        }
         return;
     }
-    if (p->control.chan.conn || p->interrupt.chan.conn) {
-        last_error = EBUSY; if (is_audio) audio_failure(1, EBUSY); return;
+    if (busy_or_connected) {
+        if (is_audio) audio_failure(1, EBUSY);
+        return;
     }
-    /* The controller has one paging procedure. Do not overlap outgoing pages
-     * or restore page scan while another peer is still connecting. */
-    for (unsigned i = 0; i < PEERS; ++i) if (peers[i].connecting) {
-        last_error = EBUSY; if (is_audio) audio_failure(1, EBUSY); return;
+
+    struct bt_br_conn_param param = {.allow_role_switch = false};
+    /* This BL616 controller cannot page a remote while page scan is enabled.
+     * Restore connectability from the task after the completion callback. */
+    bt_br_set_connectable(false);
+    bt_br_set_discoverable(false);
+
+    bool aborted_for_incoming = false;
+    taskENTER_CRITICAL();
+    if (p->conn != NULL || p->connecting ||
+        p->control.chan.conn != NULL || p->interrupt.chan.conn != NULL) {
+        aborted_for_incoming = true;
+    } else {
+        for (unsigned i = 0; i < PEERS; ++i) {
+            if (peers[i].connecting) {
+                aborted_for_incoming = true;
+                break;
+            }
+        }
+    }
+    if (aborted_for_incoming) {
+        restore_page_scan = true;
+        taskEXIT_CRITICAL();
+        return;
     }
     bool saved = p->saved && p->role == is_audio && !memcmp(p->address.val, address.val, 6);
     uint8_t slot = saved ? p->slot : 0xff;
@@ -1535,19 +1667,27 @@ static void start_connection(operation_t *op, bool is_retry)
     p->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(10000);
     setup_channels(p);
     p->connecting = true;
-    struct bt_br_conn_param param = {.allow_role_switch = false};
-    /* This BL616 controller cannot page a remote while page scan is enabled.
-     * Restore connectability from the task after the completion callback. */
-    bt_br_set_connectable(false);
-    bt_br_set_discoverable(false);
+    taskEXIT_CRITICAL();
+
+    if (!is_audio && a2dp_sig_open && dongle_usb_audio_is_streaming()) {
+        dongle_usb_audio_request_tx_stepdown();
+    }
     struct bt_conn *connection = bt_conn_create_br(&address, &param);
     /* Bouffalo returns a borrowed sticky reference, unlike Zephyr. The SDK
      * releases it on failure/disconnect. The success callback takes our own
      * reference; never store or unref the borrowed return value here. */
     if (!connection) {
+        taskENTER_CRITICAL();
         p->connecting = false; restore_page_scan = true;
         p->retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(next_retry_delay_ms(p));
-        last_error = ECONNREFUSED; if (is_audio) audio_failure(1, ECONNREFUSED);
+        last_error = ECONNREFUSED;
+        taskEXIT_CRITICAL();
+        if (is_audio) audio_failure(1, ECONNREFUSED);
+    } else if (connection->state == BT_CONN_CONNECTED) {
+        taskENTER_CRITICAL();
+        p->connecting = false;
+        restore_page_scan = true;
+        taskEXIT_CRITICAL();
     }
 }
 static void save_peer(peer_t *p)
@@ -1888,14 +2028,19 @@ static void radio_task(void *unused)
                         printf("[RADIO] HFP SDP discover err=%d\r\n", sdp_err);
                     }
                 }
+                uint8_t ch = 0U;
+                taskENTER_CRITICAL();
                 if (hfp_remote_rfcomm_chan != 0U && !hfp_dlc_connected && !hfp_dlc_connecting) {
-                    const uint8_t ch = hfp_remote_rfcomm_chan;
+                    ch = hfp_remote_rfcomm_chan;
                     hfp_remote_rfcomm_chan = 0U;
+                    hfp_dlc_connecting = true;
+                }
+                taskEXIT_CRITICAL();
+                if (ch != 0U) {
                     memset(&hfp_dlc, 0, sizeof(hfp_dlc));
                     hfp_dlc.ops = &hfp_dlc_ops;
                     hfp_dlc.mtu = 127U;
                     hfp_dlc.required_sec_level = BT_SECURITY_L2;
-                    hfp_dlc_connecting = true;
                     const int rf_err = bt_rfcomm_dlc_connect(connection, &hfp_dlc, ch);
                     if (rf_err != 0) {
                         hfp_dlc_connecting = false;
@@ -2342,14 +2487,22 @@ static void radio_task(void *unused)
             if (!p->saved) save_peer(p);
             if (!p->saved) { bt_conn_unref(connection); continue; }
             if (p->role) {
-                if (!p->opening && !a2dp_sig_open && !a2dp_sig_chan.chan.conn) {
+                taskENTER_CRITICAL();
+                const bool start_sig = !p->opening && !a2dp_sig_open &&
+                                       !a2dp_sig_connecting && !a2dp_sig_chan.chan.conn;
+                if (start_sig) {
                     p->opening = true;
+                    a2dp_sig_connecting = true;
+                }
+                taskEXIT_CRITICAL();
+                if (start_sig) {
                     memset(&a2dp_sig_chan, 0, sizeof(a2dp_sig_chan));
                     a2dp_sig_chan.chan.ops = &a2dp_sig_ops;
                     a2dp_sig_chan.rx.mtu = 672U;
                     int err = bt_l2cap_chan_connect(connection, &a2dp_sig_chan.chan, 0x0019U);
                     if (err) {
                         p->opening = false;
+                        a2dp_sig_connecting = false;
                         audio_failure(3, err);
                     }
                 }

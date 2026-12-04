@@ -29,6 +29,7 @@ static volatile uint32_t bt_sample_rate_hz = 44100U;
 static volatile uint16_t bt_media_mtu = 672U;
 static volatile bool encoder_reset_pending;
 static volatile bool pcm_reset_pending;
+static volatile bool tx_stepdown_pending;
 static dongle_audio_stream_t pcm;
 static uint8_t storage[32768];
 _Static_assert((sizeof(storage) & (sizeof(storage) - 1U)) == 0U, "pcm storage must be a power of two");
@@ -94,6 +95,10 @@ void dongle_usb_audio_streaming(bool active, uint8_t codec, uint32_t rate_hz, ui
     printf("[AUDIO] streaming=%u codec=%u bt_rate=%lu usb_rate=%lu\r\n",
            active ? 1U : 0U, codec, (unsigned long)bt_sample_rate_hz,
            (unsigned long)usb_sample_rate_hz);
+}
+void dongle_usb_audio_request_tx_stepdown(void)
+{
+    tx_stepdown_pending = true;
 }
 bool dongle_usb_audio_is_streaming(void) { return playing; }
 bool dongle_usb_audio_playback_open(void) { return configured && opened; }
@@ -607,6 +612,13 @@ static void audio_task(void *unused)
                 dongle_audio_resample_s16_stereo(usb_pcm, usb_frames, bt_pcm, bt_frames);
                 src_pcm = bt_pcm;
             }
+            if (tx_stepdown_pending) {
+                tx_stepdown_pending = false;
+                last_congestion_us = now;
+                last_quality_up_us = now;
+                dongle_a2dp_encoder_on_tx_congestion();
+                dongle_a2dp_encoder_on_tx_congestion();
+            }
             size_t pdu_len = 0U;
             const int enc_rc = dongle_a2dp_encoder_encode(src_pcm, bt_frames, media_pdu,
                                                           sizeof(media_pdu), &pdu_len);
@@ -615,7 +627,7 @@ static void audio_task(void *unused)
                 unsigned retries = 0U;
                 const uint64_t t_snd0 = bflb_mtimer_get_time_us();
                 if (pdu_len > 0U) {
-                    for (unsigned attempt = 0U; attempt < 120U; ++attempt) {
+                    for (unsigned attempt = 0U; attempt < 240U; ++attempt) {
                         snd_rc = dongle_bluetooth_send_a2dp_media(media_pdu, pdu_len);
                         if (snd_rc >= 0 ||
                             (snd_rc != -ENOMEM && snd_rc != -EAGAIN && snd_rc != -ENOBUFS) ||

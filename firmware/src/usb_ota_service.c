@@ -22,6 +22,10 @@
 #include "task.h"
 #include "usbd_core.h"
 #include "usbd_cdc_acm.h"
+#ifdef BL616
+#include "bflb_irq.h"
+#include "bl616_irq.h"
+#endif
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -773,15 +777,26 @@ static void usb_ota_task(void *argument)
                 dongle_bluetooth_connected_devices());
         }
         if (session.handle == NULL && dongle_usb_profile_pending()) {
-            const TickType_t wait_start = xTaskGetTickCount();
-            while (!dongle_usb_hid_reply_seen() &&
-                   (TickType_t)(xTaskGetTickCount() - wait_start) <
-                       pdMS_TO_TICKS(300U)) {
-                vTaskDelay(pdMS_TO_TICKS(1U));
+            if (usb_configured) {
+                const TickType_t wait_start = xTaskGetTickCount();
+                while (!dongle_usb_hid_reply_seen() &&
+                       (TickType_t)(xTaskGetTickCount() - wait_start) <
+                           pdMS_TO_TICKS(300U)) {
+                    vTaskDelay(pdMS_TO_TICKS(1U));
+                }
             }
-            (void)usbd_deinitialize(USB_OTA_BUS_ID);
+            dongle_usb_gamepad_event(USBD_EVENT_DEINIT);
+            dongle_usb_audio_event(USBD_EVENT_DEINIT);
             usb_configured = false;
             usb_rx_armed = false;
+            vTaskDelay(pdMS_TO_TICKS(5U));
+#ifdef BL616
+            bflb_irq_disable(BL616_IRQ_USB);
+#endif
+            (void)usbd_deinitialize(USB_OTA_BUS_ID);
+#ifdef BL616
+            bflb_irq_clear_pending(BL616_IRQ_USB);
+#endif
             dongle_usb_profile_activate();
             vTaskDelay(pdMS_TO_TICKS(250U));
             const int attach_err = attach_usb_stack(false);

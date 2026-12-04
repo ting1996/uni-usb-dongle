@@ -29,7 +29,7 @@ uint32_t dongle_runtime_stats_ticks(void);
 #define configMAX_CO_ROUTINE_PRIORITIES         2U
 #define configUSE_TIMERS                        1
 #define configTIMER_TASK_PRIORITY               30U
-#define configTIMER_QUEUE_LENGTH                20U
+#define configTIMER_QUEUE_LENGTH                40U
 #define configTIMER_TASK_STACK_DEPTH            1024U
 #define configUSE_POSIX_ERRNO                   1
 #define configCHECK_FOR_STACK_OVERFLOW          2

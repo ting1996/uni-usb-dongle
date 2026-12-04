@@ -38,6 +38,7 @@
     AUDIO_AC_OUTPUT_TERMINAL_DESCRIPTOR_INIT(12, AUDIO_OUTTERM_SPEAKER, 11), \
     AUDIO_AS_DESCRIPTOR_INIT(as_intf, 11, 2, 2, 16, 0x03, 0x09, 388, interval, AUDIO_SAMPLE_FREQ_3B(44100), AUDIO_SAMPLE_FREQ_3B(48000), AUDIO_SAMPLE_FREQ_3B(96000))
 void dongle_usb_audio_streaming(bool active, uint8_t codec, uint32_t bt_sample_rate_hz, uint16_t media_mtu);
+void dongle_usb_audio_request_tx_stepdown(void);
 bool dongle_usb_audio_is_streaming(void);
 bool dongle_usb_audio_playback_open(void);
 bool dongle_usb_audio_mic_open(void);
