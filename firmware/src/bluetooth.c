@@ -40,7 +40,7 @@
 #include <errno.h>
 #include <stdio.h>
 
-#define PEERS 2
+#define PEERS 3
 #define FOUND 10
 #define HID_MTU 672
 /* The SDK's buffer registry references these application pools by name. */
@@ -218,6 +218,25 @@ static peer_t *find_peer(struct bt_conn *conn)
 { if (!conn) return NULL; for (unsigned i = 0; i < PEERS; ++i) if (peers[i].conn == conn) return &peers[i]; return NULL; }
 static peer_t *peer_address(const bt_addr_t *address)
 { for (unsigned i = 0; i < PEERS; ++i) if (!memcmp(peers[i].address.val, address->val, 6)) return &peers[i]; return NULL; }
+static peer_t *alloc_idle_peer_locked(bool is_audio)
+{
+    for (unsigned pass = 0U; pass < 3U; ++pass) {
+        for (unsigned i = 0U; i < PEERS; ++i) {
+            if (peers[i].conn || peers[i].connecting ||
+                peers[i].control.chan.conn || peers[i].interrupt.chan.conn) {
+                continue;
+            }
+            if (pass == 0U && peers[i].saved) {
+                continue;
+            }
+            if (pass == 1U && peers[i].role != (is_audio ? 1U : 0U)) {
+                continue;
+            }
+            return &peers[i];
+        }
+    }
+    return NULL;
+}
 static peer_t *channel_peer(struct bt_l2cap_chan *chan)
 {
     if (chan == NULL) {
@@ -958,6 +977,39 @@ static void connected(struct bt_conn *conn, uint8_t err)
 
     taskENTER_CRITICAL();
     peer_t *p = peer_address(info.br.dst);
+    if (!p && !blocked) {
+        if (catalog != NULL) {
+            for (unsigned s = 0U; s < 2U; ++s) {
+                if (catalog->controllers[s].paired &&
+                    !memcmp(catalog->controllers[s].address, host_addr, 6)) {
+                    p = alloc_idle_peer_locked(false);
+                    if (p != NULL) {
+                        memset(p, 0, sizeof(*p));
+                        p->address = *info.br.dst;
+                        p->role = 0U;
+                        p->slot = (uint8_t)s;
+                        p->saved = true;
+                        p->reconnect = true;
+                        setup_channels(p);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!p && dongle_catalog_address_is_valid(headphone) &&
+            !memcmp(headphone, host_addr, 6)) {
+            p = alloc_idle_peer_locked(true);
+            if (p != NULL) {
+                memset(p, 0, sizeof(*p));
+                p->address = *info.br.dst;
+                p->role = 1U;
+                p->slot = 0xffU;
+                p->saved = true;
+                p->reconnect = true;
+                setup_channels(p);
+            }
+        }
+    }
     bool outgoing = p && p->connecting;
     if (p) {
         p->connecting = false;
@@ -1009,6 +1061,9 @@ static void connected(struct bt_conn *conn, uint8_t err)
     taskEXIT_CRITICAL();
 
     if (reject_unknown) {
+        printf("[RADIO] rejected unknown ACL %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+               host_addr[0], host_addr[1], host_addr[2],
+               host_addr[3], host_addr[4], host_addr[5]);
         bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
         return;
     }
@@ -1592,9 +1647,7 @@ static void start_connection(operation_t *op, bool is_retry)
     uint8_t cur_audio_state = 0U;
     taskENTER_CRITICAL();
     peer_t *p = peer_address(&address);
-    if (!p) for (unsigned i = 0; i < PEERS; ++i)
-        if (!peers[i].conn && !peers[i].connecting &&
-            !peers[i].control.chan.conn && !peers[i].interrupt.chan.conn) { p = &peers[i]; break; }
+    if (!p) p = alloc_idle_peer_locked(is_audio);
     if (!p) {
         last_error = EBUSY;
         busy_or_connected = true;
@@ -2280,12 +2333,12 @@ static void radio_task(void *unused)
                             locked = ds_lock();
                             ++ds_stats[p->slot].bt_feat_set_ok;
                             ds_unlock(locked);
+                            printf("[RADIO] DS feat set 0x%02x %02x %02x\r\n",
+                                   bt_feat[0], bt_feat[1], bt_feat[2]);
                             if (bt_feat[0] == 0x80U) {
                                 p->ds_80_await_handshake = true;
                                 p->ds_80_poll_at = now + pdMS_TO_TICKS(25);
                                 p->ds_80_repoll_left = 5U;
-                            } else if (bt_feat[0] == 0x08U) {
-                                p->ds_pending_get_id = 0x08U;
                             }
                         }
                     }
@@ -2778,7 +2831,7 @@ size_t dongle_bluetooth_dualsense_feature(
             copied = 64U;
         } else if (p->control_open && p->authenticated &&
                    dongle_dualsense_feature_size(report_id) != 0U &&
-                   report_id != 0x80U) {
+                   report_id != 0x80U && report_id != 0x08U) {
             ds_feat_get_req[slot] = report_id;
         }
         break;
@@ -2949,7 +3002,10 @@ bool dongle_bluetooth_send_dualsense_feature(
     }
     const uint8_t id = usb_report[0];
     const size_t expected = dongle_dualsense_feature_size(id);
-    if ((id != 0x80U && id != 0x08U) || expected < 6U ||
+    /* Do not forward DualSense feature 0x08 (Set Bluetooth Control) over BT:
+     * USB hosts send 0x08 to disable/disconnect Bluetooth on wired controllers,
+     * which causes a wireless DualSense to immediately drop with HCI reason=19. */
+    if (id != 0x80U || expected < 6U ||
         size < expected - 4U || size > sizeof(ds_feat_tx_buf[slot])) {
         return false;
     }

@@ -114,6 +114,7 @@ static void apply_device_identity(uint8_t profile)
     uint16_t pid = 0xffffU;
     uint16_t bcd = 0x0104U;
     uint8_t iserial = 3U;
+    uint8_t dev_class = 0xefU, dev_sub = 0x02U, dev_proto = 0x01U;
     if (profile == DONGLE_PROFILE_XINPUT) { vid = 0x045eU; pid = 0x028eU; }
     if (profile == DONGLE_PROFILE_PS4) { vid = 0x054cU; pid = 0x09ccU; }
     if (profile == DONGLE_PROFILE_SWITCH) { vid = 0x057eU; pid = 0x2009U; }
@@ -123,11 +124,17 @@ static void apply_device_identity(uint8_t profile)
         if (dongle_usb_profile_has_dualsense_audio()) {
             bcd = 0x0100U;
             iserial = 0U;
+            dev_class = 0x00U;
+            dev_sub = 0x00U;
+            dev_proto = 0x00U;
         } else {
             bcd = 0x0101U;
             iserial = 3U;
         }
     }
+    device_descriptor[4] = dev_class;
+    device_descriptor[5] = dev_sub;
+    device_descriptor[6] = dev_proto;
     device_descriptor[8] = (uint8_t)(vid & 0xffU);
     device_descriptor[9] = (uint8_t)(vid >> 8U);
     device_descriptor[10] = (uint8_t)(pid & 0xffU);
@@ -207,7 +214,7 @@ uint8_t dongle_usb_profile_mgmt_interface(void)
 uint8_t dongle_usb_profile_gamepad_out_ep(uint8_t slot)
 {
     if (dongle_usb_profile_dualsense_split_audio()) {
-        return 0U;
+        return 0x01U;
     }
     if (slot == 0U && dongle_usb_profile_gamepad_count() == 1U &&
         active != DONGLE_PROFILE_GENERIC) {

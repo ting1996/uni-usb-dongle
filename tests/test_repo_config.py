@@ -179,6 +179,17 @@ class RepoConfigTests(unittest.TestCase):
             ".graphifyignore must contain non-comment third_party/ entry",
         )
 
+    def test_bluetooth_blocks_dualsense_feature_0x08_over_bt(self):
+        content = _read("firmware/src/bluetooth.c")
+        self.assertNotIn("id != 0x80U && id != 0x08U", content)
+        self.assertIn("if (id != 0x80U || expected < 6U ||", content)
+        self.assertIn("report_id != 0x80U && report_id != 0x08U", content)
+        self.assertNotIn("p->ds_pending_get_id = 0x08U;", content)
+
+    def test_bluetooth_peers_capacity_covers_two_controllers_and_headphone(self):
+        content = _read("firmware/src/bluetooth.c")
+        self.assertIn("#define PEERS 3", content)
+
 
 if __name__ == "__main__":
     unittest.main()
