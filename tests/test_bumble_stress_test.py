@@ -73,6 +73,28 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         missing = bst.evaluate_controller_metrics(None, target_hz=250.0)
         self.assertEqual(missing, ["UB500 summary missing"])
 
+        trap_failures = bst.evaluate_controller_metrics(
+            {
+                "tx_packets": 500,
+                "tx_31_packets": 0,
+                "tx_errors": 0,
+                "actual_hz": 250.0,
+                "feat_08_disconnects": 1,
+                "rx_crc_errors": 2,
+                "rx_39_crc_errors": 1,
+                "rx_feat_crc_errors": 3,
+                "feat_gets": 0,
+            },
+            target_hz=250.0,
+            require_full_report_mode=True,
+        )
+        self.assertTrue(any("Feature 0x08" in f for f in trap_failures))
+        self.assertTrue(any("rx_crc_errors=2" in f for f in trap_failures))
+        self.assertTrue(any("rx_39_crc_errors=1" in f for f in trap_failures))
+        self.assertTrue(any("rx_feat_crc_errors=3" in f for f in trap_failures))
+        self.assertTrue(any("0x31" in f for f in trap_failures))
+        self.assertTrue(any("GET_REPORT" in f for f in trap_failures))
+
     def test_scan_uart_anomalies(self):
         clean_log = "[RADIO] ready\n[AUDIO] stream started\n"
         self.assertEqual(bst.scan_uart_anomalies(clean_log), [])
@@ -116,6 +138,9 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         self.assertIn("edge_ytmusic_rf_jitter_backpressure", bst.EDGE_SCENARIOS)
         self.assertIn("edge_tx_queue_stall_drop", bst.EDGE_SCENARIOS)
         self.assertIn("edge_idle_reconnect_leak", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_ds_device_initiated_reconnect", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_theatre_u_device_initiated_reconnect", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_real_devices_coex_reconnect_race", bst.EDGE_SCENARIOS)
         self.assertIn("stress_rapid_reconnect_heap_leak", bst.STRESS_SCENARIOS)
         self.assertIn("stress_overnight_soak", bst.STRESS_SCENARIOS)
 

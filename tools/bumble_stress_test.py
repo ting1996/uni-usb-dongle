@@ -107,6 +107,9 @@ EDGE_SCENARIOS = (
     "edge_ytmusic_rf_jitter_backpressure",
     "edge_tx_queue_stall_drop",
     "edge_idle_reconnect_leak",
+    "edge_ds_device_initiated_reconnect",
+    "edge_theatre_u_device_initiated_reconnect",
+    "edge_real_devices_coex_reconnect_race",
 )
 STRESS_SCENARIOS = (
     "stress_coex_soak",
@@ -195,6 +198,8 @@ def evaluate_controller_metrics(
     ub500_summary: dict[str, Any] | None,
     target_hz: float,
     thresholds: ScenarioThresholds = ScenarioThresholds(),
+    *,
+    require_full_report_mode: bool = False,
 ) -> list[str]:
     """Return a list of failure reasons for UB500 DualSense controller metrics."""
     failures: list[str] = []
@@ -211,6 +216,25 @@ def evaluate_controller_metrics(
     min_hz = target_hz * thresholds.min_ds_rate_ratio
     if achieved_hz < min_hz:
         failures.append(f"UB500 achieved rate {achieved_hz:.1f} Hz < {min_hz:.1f} Hz (target {target_hz:.0f} Hz)")
+    feat_08_disc = int(ub500_summary.get("feat_08_disconnects", 0))
+    if feat_08_disc > 0:
+        failures.append(f"UB500 dropped by forbidden Feature 0x08 (count={feat_08_disc})")
+    rx_crc_err = int(ub500_summary.get("rx_crc_errors", 0))
+    if rx_crc_err > 0:
+        failures.append(f"UB500 rx_crc_errors={rx_crc_err}")
+    rx_39_crc_err = int(ub500_summary.get("rx_39_crc_errors", 0))
+    if rx_39_crc_err > 0:
+        failures.append(f"UB500 rx_39_crc_errors={rx_39_crc_err}")
+    rx_feat_crc_err = int(ub500_summary.get("rx_feat_crc_errors", 0))
+    if rx_feat_crc_err > 0:
+        failures.append(f"UB500 rx_feat_crc_errors={rx_feat_crc_err}")
+    if require_full_report_mode:
+        tx_31 = int(ub500_summary.get("tx_31_packets", 0))
+        feat_gets = int(ub500_summary.get("feat_gets", 0))
+        if tx_31 == 0:
+            failures.append("UB500 never upgraded to full 0x31 input reports")
+        if feat_gets == 0:
+            failures.append("UB500 received 0 GET_REPORT feature requests")
     return failures
 
 
@@ -774,6 +798,13 @@ class HardwareTestRunner:
         abrupt_disconnect_after: float = 0.0,
         rx_jitter_ms: float = 0.0,
         rx_jitter_every: float = 3.0,
+        profile: str = "theatre-u",
+        reconnect_to: str = "",
+        reconnect_delay: float = 0.5,
+        initiate_avdtp: bool = False,
+        enable_avrcp: bool | None = None,
+        enable_hfp: bool | None = None,
+        exit_on_disconnect: bool = False,
     ) -> BumbleProcess:
         report_path = self._report_file(f"ax210_{tag}")
         cmd = [
@@ -781,6 +812,8 @@ class HardwareTestRunner:
             str(A2DP_SINK_SCRIPT),
             "--transport",
             self.args.ax210_transport,
+            "--profile",
+            profile,
             "--codecs",
             codecs,
             "--ldac-rate",
@@ -804,6 +837,20 @@ class HardwareTestRunner:
             cmd.extend(["--abrupt-disconnect-after", str(abrupt_disconnect_after)])
         if rx_jitter_ms > 0:
             cmd.extend(["--rx-jitter-ms", str(rx_jitter_ms), "--rx-jitter-every", str(rx_jitter_every)])
+        if reconnect_to:
+            cmd.extend(["--reconnect-to", reconnect_to, "--reconnect-delay", str(reconnect_delay)])
+        if initiate_avdtp:
+            cmd.append("--initiate-avdtp")
+        if enable_avrcp is True:
+            cmd.append("--enable-avrcp")
+        elif enable_avrcp is False:
+            cmd.append("--no-avrcp")
+        if enable_hfp is True:
+            cmd.append("--enable-hfp")
+        elif enable_hfp is False:
+            cmd.append("--no-hfp")
+        if exit_on_disconnect:
+            cmd.append("--exit-on-disconnect")
         proc = BumbleProcess(cmd, report_path, f"AX210({codecs})")
         proc.start(ready_timeout=self.args.ready_timeout)
         return proc
@@ -814,6 +861,12 @@ class HardwareTestRunner:
         duration: float,
         timeout: float,
         tag: str,
+        reconnect_to: str = "",
+        reconnect_delay: float = 0.5,
+        start_in_31: bool = False,
+        abrupt_disconnect_after: float = 0.0,
+        toggle_mute_after: float = 0.0,
+        exit_on_disconnect: bool = False,
     ) -> BumbleProcess:
         report_path = self._report_file(f"ub500_{tag}")
         cmd = [
@@ -830,6 +883,16 @@ class HardwareTestRunner:
             "--report",
             str(report_path),
         ]
+        if reconnect_to:
+            cmd.extend(["--reconnect-to", reconnect_to, "--reconnect-delay", str(reconnect_delay)])
+        if start_in_31:
+            cmd.append("--start-in-31")
+        if abrupt_disconnect_after > 0:
+            cmd.extend(["--abrupt-disconnect-after", str(abrupt_disconnect_after)])
+        if toggle_mute_after > 0:
+            cmd.extend(["--toggle-mute-after", str(toggle_mute_after)])
+        if exit_on_disconnect:
+            cmd.append("--exit-on-disconnect")
         proc = BumbleProcess(cmd, report_path, f"UB500({rate}Hz)")
         proc.start(ready_timeout=self.args.ready_timeout)
         return proc
@@ -1634,6 +1697,250 @@ class HardwareTestRunner:
                 ax210_rec.stop()
             if ub500_rec is not None:
                 ub500_rec.stop()
+
+    def scenario_edge_ds_device_initiated_reconnect(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_ds_device_initiated_reconnect (0x01->0x31, strict 0x08, 2x PS-button reconnect)...", flush=True)
+        self._set_dualsense_poll_rate("250hz")
+        failures: list[str] = []
+        cycles: list[dict[str, Any]] = []
+        ub_init = self._start_ub500(rate=250.0, duration=4.0, timeout=45.0, tag="ds_init", exit_on_disconnect=True)
+        m62_addr = ""
+        try:
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub_init.bd_addr or "", seq=240)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="initial UB500 pairing",
+                procs=[ub_init],
+            )
+            init_report = ub_init.wait_and_read_report(timeout=20.0)
+            disconnect_targets(self.args.device, [ub_init.bd_addr or ""])
+            wait_for_radio_condition(
+                self.args.device,
+                lambda s: int(s.get("controllers", 0)) == 0,
+                timeout=10.0,
+                desc="UB500 disconnected before device-initiated reconnect",
+            )
+            failures.extend(
+                evaluate_controller_metrics(
+                    init_report, 250.0, self.thresholds, require_full_report_mode=True
+                )
+            )
+            m62_addr = str((init_report or {}).get("peer_bd_addr", "")).strip()
+            if not m62_addr:
+                failures.append("UB500 initial report missing peer_bd_addr (M62 BD_ADDR)")
+                return failures, {"init": init_report, "cycles": cycles}
+        finally:
+            ub_init.stop()
+
+        for idx in range(1, 3):
+            time.sleep(1.0)
+            ub_rec = self._start_ub500(
+                rate=250.0,
+                duration=4.0,
+                timeout=45.0,
+                tag=f"ds_rec{idx}",
+                reconnect_to=m62_addr,
+                reconnect_delay=0.5,
+                exit_on_disconnect=True,
+            )
+            try:
+                self._wait_with_proc_logs(
+                    lambda s: int(s.get("controllers", 0)) >= 1,
+                    timeout=self.args.connect_timeout,
+                    desc=f"UB500 device-initiated reconnect cycle {idx}",
+                    procs=[ub_rec],
+                )
+                rec_report = ub_rec.wait_and_read_report(timeout=20.0)
+                disconnect_targets(self.args.device, [ub_rec.bd_addr or ""])
+                wait_for_radio_condition(
+                    self.args.device,
+                    lambda s: int(s.get("controllers", 0)) == 0,
+                    timeout=10.0,
+                    desc=f"UB500 disconnected after reconnect cycle {idx}",
+                )
+                f = evaluate_controller_metrics(
+                    rec_report, 250.0, self.thresholds, require_full_report_mode=True
+                )
+                if not (rec_report or {}).get("reconnected_outgoing"):
+                    f.append("UB500 did not complete outgoing reconnect")
+                cycles.append({"cycle": idx, "passed": not f, "failures": f, "ub500": rec_report})
+                failures.extend([f"reconnect cycle {idx}: {item}" for item in f])
+            finally:
+                ub_rec.stop()
+
+        return failures, {"m62_addr": m62_addr, "init": init_report, "cycles": cycles}
+
+    def scenario_edge_theatre_u_device_initiated_reconnect(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_theatre_u_device_initiated_reconnect (Theatre U AVRCP+HFP+DelayReport outgoing reconnect)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=244)
+        failures: list[str] = []
+        ax_init = self._start_ax210(
+            "ldac,aac,sbc", "all", duration=8.0, timeout=55.0, tag="tu_init", profile="theatre-u", exit_on_disconnect=True
+        )
+        m62_addr = ""
+        init_report: dict[str, Any] | None = None
+        try:
+            self._pair_audio_and_wait(ax_init)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U AVDTP open",
+                procs=[ax_init],
+            )
+            before_init = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(4.0, rate=48000)
+            exp_init = int(round(4.0 * 44100)) * 4
+            after_init = read_radio_state_retry(self.args.device)
+            init_deltas = compute_radio_deltas(before_init, after_init)
+            disconnect_targets(self.args.device, [ax_init.bd_addr or ""])
+            init_report = ax_init.wait_and_read_report(timeout=20.0)
+            wait_for_radio_condition(
+                self.args.device,
+                lambda s: not bool(s.get("audio_connected")),
+                timeout=10.0,
+                desc="AX210 disconnected before Theatre U outgoing reconnect",
+            )
+            failures.extend(evaluate_audio_metrics(init_deltas, exp_init, init_report, self.thresholds))
+            m62_addr = str((init_report or {}).get("peer_bd_addr", "")).strip()
+            if not m62_addr:
+                failures.append("AX210 initial report missing peer_bd_addr (M62 BD_ADDR)")
+                return failures, {"init": init_report, "init_deltas": init_deltas, "ax_init_tail": ax_init.tail_logs(25)}
+        finally:
+            ax_init.stop()
+
+        time.sleep(1.0)
+        ax_rec = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=10.0,
+            timeout=55.0,
+            tag="tu_rec",
+            profile="theatre-u",
+            reconnect_to=m62_addr,
+            reconnect_delay=0.5,
+            initiate_avdtp=True,
+            exit_on_disconnect=True,
+        )
+        try:
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_connected")) and bool(s.get("audio_authenticated")) and int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U outgoing reconnect AVDTP open",
+                procs=[ax_rec],
+            )
+            before_rec = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(6.0, rate=48000)
+            exp_rec = int(round(6.0 * 44100)) * 4
+            after_rec = read_radio_state_retry(self.args.device)
+            rec_deltas = compute_radio_deltas(before_rec, after_rec)
+            disconnect_targets(self.args.device, [ax_rec.bd_addr or ""])
+            rec_report = ax_rec.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(rec_deltas, exp_rec, rec_report, self.thresholds))
+            return failures, {
+                "m62_addr": m62_addr,
+                "init_deltas": init_deltas,
+                "init": init_report,
+                "rec_deltas": rec_deltas,
+                "reconnect": rec_report,
+            }
+        finally:
+            ax_rec.stop()
+
+    def scenario_edge_real_devices_coex_reconnect_race(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_real_devices_coex_reconnect_race (simultaneous Theatre U + DualSense 500Hz outgoing reconnect)...", flush=True)
+        self._set_dualsense_poll_rate("500hz")
+        set_live_codec(self.args.device, "auto", seq=248)
+        failures: list[str] = []
+        ax_init = self._start_ax210(
+            "ldac,aac,sbc", "all", duration=8.0, timeout=60.0, tag="race_tu_init", profile="theatre-u", exit_on_disconnect=True
+        )
+        ub_init = self._start_ub500(rate=500.0, duration=4.0, timeout=60.0, tag="race_ds_init", exit_on_disconnect=True)
+        m62_addr = ""
+        try:
+            self._pair_audio_and_wait(ax_init)
+            send_bt_command(self.args.device, CMD_PAIR_CONTROLLER, ub_init.bd_addr or "", seq=249)
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="initial bond of Theatre U + DualSense",
+                procs=[ax_init, ub_init],
+            )
+            disconnect_targets(self.args.device, [ax_init.bd_addr or "", ub_init.bd_addr or ""])
+            ax_init_rep = ax_init.wait_and_read_report(timeout=20.0)
+            ub_init_rep = ub_init.wait_and_read_report(timeout=20.0)
+            wait_for_radio_condition(
+                self.args.device,
+                lambda s: not bool(s.get("audio_connected")) and int(s.get("controllers", 0)) == 0,
+                timeout=15.0,
+                desc="both peers disconnected before coex reconnect race",
+            )
+            m62_addr = str(
+                (ax_init_rep or {}).get("peer_bd_addr")
+                or (ub_init_rep or {}).get("peer_bd_addr")
+                or ""
+            ).strip()
+            if not m62_addr:
+                failures.append("Initial bond reports missing peer_bd_addr (M62 BD_ADDR)")
+                return failures, {"ax_init": ax_init_rep, "ub_init": ub_init_rep}
+        finally:
+            ax_init.stop()
+            ub_init.stop()
+
+        time.sleep(1.0)
+        # Launch both adapters simultaneously to race incoming ACLs, role switches, SDP, and USB re-enum.
+        ax_rec = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=16.0,
+            timeout=75.0,
+            tag="race_tu_rec",
+            profile="theatre-u",
+            reconnect_to=m62_addr,
+            reconnect_delay=0.5,
+            initiate_avdtp=True,
+            exit_on_disconnect=True,
+        )
+        ub_rec = self._start_ub500(
+            rate=500.0,
+            duration=16.0,
+            timeout=75.0,
+            tag="race_ds_rec",
+            reconnect_to=m62_addr,
+            reconnect_delay=0.5,
+            exit_on_disconnect=True,
+        )
+        try:
+            self._wait_with_proc_logs(
+                lambda s: bool(s.get("audio_authenticated")) and int(s.get("audio_state", 0)) in (4, 5) and int(s.get("controllers", 0)) >= 1,
+                timeout=self.args.connect_timeout,
+                desc="simultaneous coex reconnect AVDTP open",
+                procs=[ax_rec, ub_rec],
+            )
+            time.sleep(2.0)  # Let Windows USB audio re-enumeration settle
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(10.0, rate=48000)
+            exp = int(round(10.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax_rec.bd_addr or "", ub_rec.bd_addr or ""])
+            ax_report = ax_rec.wait_and_read_report(timeout=20.0)
+            ub_report = ub_rec.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, exp, ax_report, self.thresholds))
+            failures.extend(
+                evaluate_controller_metrics(
+                    ub_report, 500.0, self.thresholds, require_full_report_mode=True
+                )
+            )
+            return failures, {
+                "m62_addr": m62_addr,
+                "deltas": deltas,
+                "ax210": ax_report,
+                "ub500": ub_report,
+            }
+        finally:
+            ax_rec.stop()
+            ub_rec.stop()
 
     def scenario_stress_rapid_reconnect_heap_leak(self) -> tuple[list[str], dict[str, Any]]:
         cycles = max(5, int(self.args.cycles))

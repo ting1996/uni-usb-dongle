@@ -15,21 +15,39 @@ import sys
 import time
 from typing import Any
 
-from bumble import a2dp, avdtp, hci, l2cap
-from bumble.device import Device
-from bumble.keys import JsonKeyStore
-from bumble.pairing import PairingConfig, PairingDelegate
-from bumble.transport import open_transport
-
 try:
-    from bumble.transport.usb import EventPacketSplitter
-except ImportError:
+    from bumble import a2dp, avdtp, avrcp, core, hci, hfp, l2cap, rfcomm
+    from bumble.device import Device
+    from bumble.keys import JsonKeyStore
+    from bumble.pairing import PairingConfig, PairingDelegate
+    from bumble.transport import open_transport
+
+    try:
+        from bumble.transport.usb import EventPacketSplitter
+    except ImportError:
+        EventPacketSplitter = None
+    _BUMBLE_IMPORT_ERROR: ImportError | None = None
+except ImportError as exc:  # pragma: no cover - exercised in CI without bumble
+    a2dp = None  # type: ignore[assignment]
+    avdtp = None  # type: ignore[assignment]
+    avrcp = None  # type: ignore[assignment]
+    core = None  # type: ignore[assignment]
+    hci = None  # type: ignore[assignment]
+    hfp = None  # type: ignore[assignment]
+    l2cap = None  # type: ignore[assignment]
+    rfcomm = None  # type: ignore[assignment]
+    Device = None  # type: ignore[assignment]
+    JsonKeyStore = None  # type: ignore[assignment]
+    PairingConfig = None  # type: ignore[assignment]
+    PairingDelegate = None  # type: ignore[assignment]
+    open_transport = None  # type: ignore[assignment]
     EventPacketSplitter = None
+    _BUMBLE_IMPORT_ERROR = exc
 
 # Ensure libusb_package is available so Bumble's usb1 transport finds libusb-1.0.dll on Windows.
 try:
     import libusb_package
-    import usb.core
+    import usb.core  # noqa: F401
 
     _LIBUSB_BACKEND = libusb_package.get_libusb1_backend()
 except Exception:
@@ -43,6 +61,29 @@ LDAC_CODEC_INFO = bytes([0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x34, 0x07])
 AAC_CODEC_INFO = bytes([0xC0, 0x01, 0x84, 0x83, 0xE8, 0x00])
 # SBC: 44.1/48 kHz + all modes (0x3F), all blocks/subbands/alloc (0xFF), bitpool 2..53 (0x02, 0x35)
 SBC_CODEC_INFO = bytes([0x3F, 0xFF, 0x02, 0x35])
+
+
+def resolve_profile_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve effective device identity and protocol toggles for the selected profile."""
+    profile = getattr(args, "profile", "theatre-u")
+    explicit_name = getattr(args, "name", "")
+    if profile == "theatre-u":
+        return {
+            "profile": "theatre-u",
+            "name": explicit_name if explicit_name else "BRAVIA Theatre U",
+            "class_of_device": 0x240414,  # Wearable/Loudspeaker Audio + Rendering
+            "enable_avrcp": not bool(getattr(args, "no_avrcp", False)),
+            "enable_hfp": not bool(getattr(args, "no_hfp", False)),
+            "send_delay_report": not bool(getattr(args, "no_delay_report", False)),
+        }
+    return {
+        "profile": "generic",
+        "name": explicit_name if explicit_name else "Bumble AX210 Headphone",
+        "class_of_device": 0x240418,  # Headphones Audio + Rendering
+        "enable_avrcp": bool(getattr(args, "enable_avrcp", False)),
+        "enable_hfp": bool(getattr(args, "enable_hfp", False)),
+        "send_delay_report": bool(getattr(args, "send_delay_report", False)),
+    }
 
 
 def build_codec_capabilities(name: str, ldac_rate: str = "all") -> avdtp.MediaCodecCapabilities:
@@ -247,6 +288,12 @@ class StreamTelemetry:
 
 
 async def run_sink(args: argparse.Namespace) -> int:
+    if _BUMBLE_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            f"Google Bumble is required to run bumble_a2dp_sink.py: {_BUMBLE_IMPORT_ERROR}"
+        )
+
+    settings = resolve_profile_settings(args)
     codec_names = [c.strip().lower() for c in args.codecs.split(",") if c.strip()]
     codec_caps = [build_codec_capabilities(c, ldac_rate=args.ldac_rate) for c in codec_names]
 
@@ -262,11 +309,25 @@ async def run_sink(args: argparse.Namespace) -> int:
         "rx_jitter_events": 0,
     }
     negotiated_mtu: dict[str, int] = {"requested": args.media_mtu, "actual": 0}
+    avrcp_state: dict[str, Any] = {
+        "enabled": settings["enable_avrcp"],
+        "connected": False,
+        "volume": 64,
+        "volume_changes": 0,
+        "key_events": 0,
+    }
+    hfp_state: dict[str, Any] = {
+        "enabled": settings["enable_hfp"],
+        "connected": False,
+        "slc_ready": False,
+        "errors": 0,
+    }
+    peer_info: dict[str, Any] = {"bd_addr": "", "reconnected_outgoing": False}
 
     print(f"[BUMBLE] Opening transport: {args.transport}", flush=True)
     async with await open_transport(args.transport) as (hci_source, hci_sink):
         device = Device.with_hci(
-            args.name,
+            settings["name"],
             "00:00:00:00:00:00",
             hci_source,
             hci_sink,
@@ -282,17 +343,94 @@ async def run_sink(args: argparse.Namespace) -> int:
             namespace="bumble_ax210",
             filename=str(state_dir / "bumble_keys.json"),
         )
-        # Major: Audio/Video (0x04), Minor: Headphones (0x06 -> 0x18), Services: Rendering + Audio (0x240000)
-        device.class_of_device = 0x240418
+        device.class_of_device = settings["class_of_device"]
         device.pairing_config_factory = lambda _conn: PairingConfig(
             sc=True,
             mitm=False,
             bonding=True,
             delegate=PairingDelegate(io_capability=PairingDelegate.NO_OUTPUT_NO_INPUT),
         )
-        device.sdp_service_records = {
-            0x00010001: a2dp.make_audio_sink_service_sdp_records(0x00010001)
+        sdp_records: dict[int, list[Any]] = {
+            0x00010001: a2dp.make_audio_sink_service_sdp_records(0x00010001),
         }
+
+        avrcp_proto = None
+        if settings["enable_avrcp"]:
+            class TheatreUAvrcpDelegate(avrcp.Delegate):
+                async def get_absolute_volume(self) -> int:
+                    return int(avrcp_state["volume"])
+
+                async def set_absolute_volume(self, volume: int) -> None:
+                    avrcp_state["volume"] = int(volume)
+                    avrcp_state["volume_changes"] += 1
+                    print(f"[AVRCP] Absolute volume set to {volume}", flush=True)
+
+                async def on_key_event(self, key: Any, pressed: bool) -> None:
+                    avrcp_state["key_events"] += 1
+                    print(f"[AVRCP] Key event key={key} pressed={pressed}", flush=True)
+
+            try:
+                sdp_records[0x00010002] = avrcp.ControllerServiceSdpRecord(0x00010002).to_service_attributes()
+                sdp_records[0x00010003] = avrcp.TargetServiceSdpRecord(
+                    0x00010003,
+                    supported_features=(
+                        avrcp.TargetFeatures.CATEGORY_1 | avrcp.TargetFeatures.CATEGORY_2
+                    ),
+                ).to_service_attributes()
+                avrcp_proto = avrcp.Protocol(TheatreUAvrcpDelegate())
+                avrcp_proto.listen(device)
+                avrcp_proto.on(
+                    "start",
+                    lambda: (avrcp_state.__setitem__("connected", True), print("[AVRCP] Connected", flush=True)),
+                )
+                avrcp_proto.on(
+                    "stop",
+                    lambda: (avrcp_state.__setitem__("connected", False), print("[AVRCP] Disconnected", flush=True)),
+                )
+            except Exception as exc:
+                print(f"[AVRCP] Init warning: {exc}", flush=True)
+                avrcp_proto = None
+
+        action_tasks: list[asyncio.Task[Any]] = []
+        if settings["enable_hfp"]:
+            try:
+                hf_config = hfp.HfConfiguration(
+                    supported_hf_features=[
+                        hfp.HfFeature.CODEC_NEGOTIATION,
+                        hfp.HfFeature.HF_INDICATORS,
+                        hfp.HfFeature.ESCO_S4_SETTINGS_SUPPORTED,
+                    ],
+                    supported_hf_indicators=[],
+                    supported_audio_codecs=[
+                        hfp.AudioCodec.CVSD,
+                        hfp.AudioCodec.MSBC,
+                    ],
+                )
+                rfcomm_server = rfcomm.Server(device)
+
+                def on_hfp_dlc(dlc: Any) -> None:
+                    print("[HFP] RFCOMM DLC connected", flush=True)
+                    hfp_state["connected"] = True
+
+                    async def _run_slc() -> None:
+                        try:
+                            hf_proto = hfp.HfProtocol(dlc, hf_config)
+                            await hf_proto.initiate_slc()
+                            hfp_state["slc_ready"] = True
+                            print("[HFP] SLC ready", flush=True)
+                        except Exception as exc:
+                            hfp_state["errors"] += 1
+                            print(f"[HFP] SLC warning: {exc}", flush=True)
+
+                    action_tasks.append(asyncio.create_task(_run_slc()))
+
+                hfp_rfcomm_ch = rfcomm_server.listen(on_hfp_dlc)
+                sdp_records[0x00010004] = hfp.make_hf_sdp_records(0x00010004, hfp_rfcomm_ch, hf_config)
+            except Exception as exc:
+                hfp_state["errors"] += 1
+                print(f"[HFP] Init warning: {exc}", flush=True)
+
+        device.sdp_service_records = sdp_records
 
         orig_acl_splitter = None
         if EventPacketSplitter is not None and hasattr(hci_source, "splitters") and hci.HCI_ACL_DATA_PACKET in hci_source.splitters:
@@ -305,9 +443,19 @@ async def run_sink(args: argparse.Namespace) -> int:
         finally:
             if orig_acl_splitter is not None:
                 hci_source.splitters[hci.HCI_ACL_DATA_PACKET] = orig_acl_splitter
+        try:
+            await device.send_command(
+                hci.HCI_Write_Default_Link_Policy_Settings_Command(default_link_policy_settings=0x0001)
+            )
+        except Exception as exc:
+            print(f"[BT] Write_Default_Link_Policy warning: {exc}", flush=True)
         bd_addr = str(device.public_address)
         print(f"[BUMBLE] Powered on! AX210 BD_ADDR = {bd_addr}", flush=True)
-        print(f"[BUMBLE] Name = {args.name!r}, Codecs = {codec_names}", flush=True)
+        print(
+            f"[BUMBLE] Profile = {settings['profile']!r}, Name = {settings['name']!r}, "
+            f"CoD = 0x{settings['class_of_device']:06x}, Codecs = {codec_names}",
+            flush=True,
+        )
 
         if args.media_mtu > 0:
             listener = avdtp.Listener(registrar=None, version=(1, 3))
@@ -318,7 +466,7 @@ async def run_sink(args: argparse.Namespace) -> int:
         else:
             listener = avdtp.Listener.for_device(device)
         active_conn = None
-        action_tasks: list[asyncio.Task[Any]] = []
+        avdtp_connected = False
 
         async def _disable_scan() -> None:
             try:
@@ -328,6 +476,8 @@ async def run_sink(args: argparse.Namespace) -> int:
                 pass
 
         def on_avdtp_connection(server: avdtp.Protocol) -> None:
+            nonlocal avdtp_connected
+            avdtp_connected = True
             print("[AVDTP] Signaling connected", flush=True)
             for cap in codec_caps:
                 sink = server.add_sink(cap)
@@ -417,7 +567,7 @@ async def run_sink(args: argparse.Namespace) -> int:
                             ch = local_sink.stream.rtp_channel
                             negotiated_mtu["actual"] = int(getattr(ch, "mtu", 0) or 0)
                             print(f"[AVDTP] RTP channel open rx_mtu={negotiated_mtu['actual']}", flush=True)
-                        if args.send_delay_report:
+                        if settings["send_delay_report"]:
                             action_tasks.append(asyncio.create_task(_send_delay_report(1500)))
 
                     def on_start() -> None:
@@ -426,7 +576,7 @@ async def run_sink(args: argparse.Namespace) -> int:
                         asyncio.create_task(_disable_scan())
                         if not stream_started_once:
                             stream_started_once = True
-                            if args.send_delay_report:
+                            if settings["send_delay_report"]:
                                 action_tasks.append(asyncio.create_task(_send_delay_report(1600)))
                             if args.sink_suspend_resume > 0:
                                 action_tasks.append(asyncio.create_task(_sink_suspend_resume_loop(args.sink_suspend_resume)))
@@ -467,13 +617,17 @@ async def run_sink(args: argparse.Namespace) -> int:
         def on_connection(connection) -> None:
             nonlocal active_conn
             active_conn = connection
+            peer_info["bd_addr"] = str(connection.peer_address).split("/")[0].upper()
             print(f"[BT] Connected: {connection.peer_address} (handle=0x{connection.handle:04x})", flush=True)
 
             def on_disconn(reason) -> None:
-                nonlocal active_conn
+                nonlocal active_conn, avdtp_connected
                 if active_conn is connection:
                     active_conn = None
+                    avdtp_connected = False
                 print(f"[BT] Disconnected: reason={reason}", flush=True)
+                if args.exit_on_disconnect:
+                    stop_event.set()
 
             connection.on("disconnection", on_disconn)
             connection.on("classic_pairing", lambda: print("[BT] Classic pairing succeeded", flush=True))
@@ -482,9 +636,85 @@ async def run_sink(args: argparse.Namespace) -> int:
         device.on("connection", on_connection)
         device.on("connection_failure", lambda err: print(f"[BT] Connection failed: {err}", flush=True))
 
+        async def _outgoing_reconnect(target_addr: str, delay_s: float) -> None:
+            nonlocal active_conn
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                conn = None
+                for attempt in range(1, 16):
+                    if stop_event.is_set():
+                        return
+                    if active_conn is not None:
+                        conn = active_conn
+                        break
+                    print(
+                        f"[BT] Initiating outgoing reconnect to {target_addr} (attempt {attempt}/15)...",
+                        flush=True,
+                    )
+                    try:
+                        conn = await device.connect(target_addr, transport=core.PhysicalTransport.BR_EDR)
+                        active_conn = conn
+                        peer_info["bd_addr"] = str(conn.peer_address).split("/")[0].upper()
+                        peer_info["reconnected_outgoing"] = True
+                        break
+                    except Exception as exc:
+                        print(f"[BT] Outgoing connect attempt {attempt} failed: {exc}", flush=True)
+                        await asyncio.sleep(0.8)
+                if conn is None or stop_event.is_set():
+                    return
+
+                # Wait for host-initiated role switch + encryption before opening AVDTP/AVRCP
+                # so we do not collide with M62 manage_role() (LMP error 0x24) or trigger a
+                # spurious mid-stream re-pairing (wrong event name previously fired at t=4s).
+                enc_event = asyncio.Event()
+                if getattr(conn, "encryption", 0) or avdtp_connected:
+                    enc_event.set()
+                else:
+                    def _on_enc(*_args: Any) -> None:
+                        if getattr(conn, "encryption", 0) or avdtp_connected:
+                            enc_event.set()
+                    conn.on(conn.EVENT_CONNECTION_ENCRYPTION_CHANGE, _on_enc)
+                    try:
+                        await asyncio.wait_for(enc_event.wait(), timeout=4.0)
+                    except asyncio.TimeoutError:
+                        if not getattr(conn, "encryption", 0) and not avdtp_connected:
+                            print("[BT] Encryption not initiated by host within 4s; trying auth/encrypt", flush=True)
+                            try:
+                                await conn.authenticate()
+                            except Exception as exc:
+                                print(f"[BT] authenticate warning: {exc}", flush=True)
+                            if not getattr(conn, "encryption", 0) and not avdtp_connected:
+                                try:
+                                    await conn.encrypt()
+                                except Exception as exc:
+                                    print(f"[BT] encrypt warning: {exc}", flush=True)
+
+                await asyncio.sleep(0.3)
+                if stop_event.is_set() or active_conn is not conn:
+                    return
+                if args.initiate_avdtp and not avdtp_connected:
+                    try:
+                        server = await avdtp.Protocol.connect(conn)
+                        on_avdtp_connection(server)
+                    except Exception as exc:
+                        print(f"[AVDTP] Outgoing AVDTP connect warning (peer may have won race): {exc}", flush=True)
+                if avrcp_proto is not None and not avrcp_state["connected"]:
+                    try:
+                        await avrcp_proto.connect(conn)
+                    except Exception as exc:
+                        print(f"[AVRCP] Outgoing AVRCP connect warning: {exc}", flush=True)
+            except Exception as exc:
+                print(f"[BT] Outgoing reconnect error: {exc}", flush=True)
+
         await device.set_discoverable(True)
         await device.set_connectable(True)
         print(f"[BUMBLE] Ready and discoverable/connectable at {bd_addr}", flush=True)
+
+        if args.reconnect_to:
+            action_tasks.append(
+                asyncio.create_task(_outgoing_reconnect(args.reconnect_to, args.reconnect_delay))
+            )
 
         if args.timeout > 0:
             try:
@@ -510,9 +740,14 @@ async def run_sink(args: argparse.Namespace) -> int:
 
         summary_payload = {
             "bd_addr": bd_addr,
+            "peer_bd_addr": peer_info["bd_addr"],
+            "reconnected_outgoing": peer_info["reconnected_outgoing"],
+            "profile": settings["profile"],
             "codecs_advertised": codec_names,
             "media_mtu": negotiated_mtu,
             "sink_events": sink_events,
+            "avrcp": avrcp_state,
+            "hfp": hfp_state,
             "sessions": sessions,
         }
         print("[SUMMARY]", json.dumps(summary_payload, indent=2), flush=True)
@@ -523,14 +758,28 @@ async def run_sink(args: argparse.Namespace) -> int:
     return 0
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", default="usb:8087:0032", help="Bumble HCI transport (default: usb:8087:0032)")
-    parser.add_argument("--name", default="Bumble AX210 Headphone", help="Bluetooth device name")
+    parser.add_argument(
+        "--profile",
+        choices=("theatre-u", "generic"),
+        default="theatre-u",
+        help="Emulated sink device profile (default: theatre-u)",
+    )
+    parser.add_argument("--name", default="", help="Override Bluetooth device name")
     parser.add_argument("--codecs", default="ldac,aac,sbc", help="Comma-separated codecs to advertise (ldac,aac,sbc)")
     parser.add_argument("--ldac-rate", choices=("all", "44100", "48000", "96000"), default="all", help="LDAC sample rate capability to advertise")
     parser.add_argument("--media-mtu", type=int, default=0, help="Override AVDTP L2CAP MTU (0 = Bumble default)")
-    parser.add_argument("--send-delay-report", action="store_true", help="Send AVDTP DelayReport from sink after open/start")
+    parser.add_argument("--send-delay-report", action="store_true", help="Send AVDTP DelayReport from sink (always on in theatre-u unless --no-delay-report)")
+    parser.add_argument("--no-delay-report", action="store_true", help="Disable AVDTP DelayReport in theatre-u profile")
+    parser.add_argument("--enable-avrcp", action="store_true", help="Enable AVRCP Target+Controller in generic profile")
+    parser.add_argument("--no-avrcp", action="store_true", help="Disable AVRCP in theatre-u profile")
+    parser.add_argument("--enable-hfp", action="store_true", help="Enable HFP HF in generic profile")
+    parser.add_argument("--no-hfp", action="store_true", help="Disable HFP HF in theatre-u profile")
+    parser.add_argument("--reconnect-to", default="", help="Initiate outgoing BR/EDR reconnect to target BD_ADDR")
+    parser.add_argument("--reconnect-delay", type=float, default=0.5, help="Delay in seconds before outgoing reconnect")
+    parser.add_argument("--initiate-avdtp", action="store_true", help="Initiate outgoing AVDTP signaling after --reconnect-to")
     parser.add_argument("--sink-suspend-resume", type=float, default=0.0, help="Interval in seconds for sink-initiated AVDTP SUSPEND/START")
     parser.add_argument("--sink-abort-after", type=float, default=0.0, help="Seconds after START to send sink-initiated AVDTP ABORT")
     parser.add_argument("--abrupt-disconnect-after", type=float, default=0.0, help="Seconds after START to abruptly drop ACL link")
@@ -539,7 +788,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds to capture after stream START (0 = wait forever)")
     parser.add_argument("--timeout", type=float, default=0.0, help="Overall timeout in seconds (0 = no timeout)")
     parser.add_argument("--report", default="", help="Optional path to write JSON summary report")
-    return parser.parse_args()
+    parser.add_argument("--exit-on-disconnect", action="store_true", help="Exit and flush JSON report immediately when peer disconnects")
+    return parser.parse_args(argv)
 
 
 def main() -> int:

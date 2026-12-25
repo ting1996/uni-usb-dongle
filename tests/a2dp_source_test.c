@@ -154,10 +154,62 @@ static void test_label_zero_wrap_and_preferred_aac(void)
     CHECK(ctx.active_sample_rate_hz == 48000U);
 }
 
+static void test_reconfigure_while_closing_coalesces_close(void)
+{
+    test_harness_t h;
+    memset(&h, 0, sizeof(h));
+    const dongle_a2dp_source_callbacks_t cb = {
+        .send_signal = mock_send_signal,
+        .open_media = mock_open_media,
+        .close_media = mock_close_media,
+        .on_state = mock_on_state,
+    };
+    dongle_a2dp_source_t ctx;
+    dongle_a2dp_source_init(&ctx, &cb, &h);
+    dongle_a2dp_source_set_preferences(&ctx, DONGLE_AUDIO_CODEC_AUTO, 44100U);
+
+    CHECK(dongle_a2dp_source_connect(&ctx, true) == 0);
+    const uint8_t seps[] = { 0x04U, 0x08U, 0x08U, 0x08U };
+    feed_accept(&ctx, &h, AVDTP_SIG_DISCOVER, seps, sizeof(seps));
+    const uint8_t sbc_caps[] = { 0x01U, 0x00U, 0x07U, 0x06U, 0x00U, 0x00U, 0x3FU, 0xFFU, 2U, 53U };
+    feed_accept(&ctx, &h, AVDTP_SIG_GET_ALL_CAPABILITIES, sbc_caps, sizeof(sbc_caps));
+    const uint8_t ldac_caps[] = {
+        0x01U, 0x00U, 0x07U, 0x0AU, 0x00U, 0xFFU, 0x2DU, 0x01U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x34U, 0x03U
+    };
+    feed_accept(&ctx, &h, AVDTP_SIG_GET_ALL_CAPABILITIES, ldac_caps, sizeof(ldac_caps));
+    feed_accept(&ctx, &h, AVDTP_SIG_SET_CONFIGURATION, NULL, 0U);
+    feed_accept(&ctx, &h, AVDTP_SIG_OPEN, NULL, 0U);
+    CHECK(dongle_a2dp_source_media_connected(&ctx) == 0);
+    feed_accept(&ctx, &h, AVDTP_SIG_START, NULL, 0U);
+    CHECK(ctx.state == DONGLE_A2DP_STATE_STREAMING);
+
+    /* First reconfigure sends AVDTP_SIG_CLOSE and enters CLOSING. */
+    const unsigned tx_before = h.tx_count;
+    CHECK(dongle_a2dp_source_reconfigure(&ctx, DONGLE_AUDIO_CODEC_SBC, 44100U) == 0);
+    CHECK(ctx.state == DONGLE_A2DP_STATE_CLOSING);
+    CHECK(h.last_tx[1] == AVDTP_SIG_CLOSE);
+    CHECK(h.tx_count == tx_before + 1U);
+    const uint8_t close_label = ctx.pending_label;
+
+    /* Second reconfigure while CLOSING updates rate/codec without sending duplicate CLOSE. */
+    CHECK(dongle_a2dp_source_reconfigure(&ctx, DONGLE_AUDIO_CODEC_SBC, 48000U) == 0);
+    CHECK(h.tx_count == tx_before + 1U);
+    CHECK(ctx.pending_label == close_label);
+    CHECK(ctx.reconfiguring);
+    CHECK(ctx.start_after_open);
+
+    /* When CLOSE accept arrives, it configures SBC at the updated 48 kHz rate. */
+    feed_accept(&ctx, &h, AVDTP_SIG_CLOSE, NULL, 0U);
+    CHECK(h.last_tx[1] == AVDTP_SIG_SET_CONFIGURATION);
+    CHECK(ctx.active_codec == DONGLE_AUDIO_CODEC_SBC);
+    CHECK(ctx.active_sample_rate_hz == 48000U);
+}
+
 int main(void)
 {
     test_auto_negotiation_selects_ldac_96k();
     test_label_zero_wrap_and_preferred_aac();
+    test_reconfigure_while_closing_coalesces_close();
     puts("A2DP source tests passed");
     return 0;
 }

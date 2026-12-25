@@ -1810,6 +1810,17 @@ static int configure_page_scan_activity(bool aggressive)
     cp->window = sys_cpu_to_le16(0x0012U);
     return bt_hci_cmd_send_sync(DONGLE_HCI_OP_WRITE_PAGE_SCAN_ACTIVITY, buf, NULL);
 }
+static int allow_role_switch(struct bt_conn *connection)
+{
+    struct net_buf *buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_LINK_POLICY,
+                                            sizeof(struct bt_hci_cp_write_link_policy));
+    if (!buf) return -ENOBUFS;
+    struct bt_hci_cp_write_link_policy *cp = net_buf_add(buf, sizeof(*cp));
+    cp->handle = sys_cpu_to_le16(connection->handle);
+    /* Enable Role Switch (bit 0) only while requesting central; Hold/Sniff/Park stay off. */
+    cp->link_policy = sys_cpu_to_le16(0x0001U);
+    return bt_hci_cmd_send_sync(BT_HCI_OP_WRITE_LINK_POLICY, buf, NULL);
+}
 static int keep_central(struct bt_conn *connection)
 {
     struct net_buf *buf = bt_hci_cmd_create(BT_HCI_OP_WRITE_LINK_POLICY,
@@ -1911,6 +1922,7 @@ static void manage_role(peer_t *p, struct bt_conn *connection)
         /* A first attempt can collide with the peer's own authentication;
          * retry once after it completes (encryption pause is handled by LM). */
         if (p->role_stage == 3 && !p->authenticated) return;
+        (void)allow_role_switch(connection);
         int err = request_central(&p->address);
         p->role_deadline = now + pdMS_TO_TICKS(1000);
         if (err) {
@@ -1926,8 +1938,12 @@ static void manage_role(peer_t *p, struct bt_conn *connection)
         p->role_stage = p->role_stage == 2 ? 3 : 0;
         break;
     }
-    if (!p->role_stage)
+    if (!p->role_stage) {
+        const bool is_audio = p->role != 0U;
+        (void)configure_packet_type(connection, is_audio);
+        (void)configure_supervision_timeout(connection, is_audio);
         printf("[RADIO] remains peripheral role=%u; audio may drop out\r\n", p->role);
+    }
 }
 static int sco_hci_disconnect(uint16_t handle, uint8_t reason)
 {

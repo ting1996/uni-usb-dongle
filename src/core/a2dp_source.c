@@ -822,6 +822,11 @@ int dongle_a2dp_source_reconfigure(dongle_a2dp_source_t *ctx,
         return -1;
     }
     dongle_a2dp_source_set_preferences(ctx, preferred_codec, usb_sample_rate_hz);
+    if (ctx->state == DONGLE_A2DP_STATE_CLOSING) {
+        ctx->reconfiguring = true;
+        ctx->start_after_open = true;
+        return 0;
+    }
     if (ctx->remote_sep_count == 0U || ctx->state < DONGLE_A2DP_STATE_OPEN) {
         return 0;
     }

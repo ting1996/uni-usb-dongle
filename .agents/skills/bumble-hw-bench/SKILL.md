@@ -162,11 +162,19 @@ Scenarios:
 - `edge_ytmusic_long_ldac_soak`: 20 s broadband music-like PCM soak with `AVDTP DelayReport` and 1 Hz WebHID `radio_state` + `audio_metrics` polling.
 - `edge_ytmusic_track_skip_cycles`: 3 back-to-back 7 s broadband music tracks separated by 0.5 s pauses (emulating YouTube Music track skips).
 - `edge_ytmusic_rf_jitter_backpressure`: 15 s broadband music stream under periodic 40 ms ACL RX backpressure jitter (`--rx-jitter-ms 40 --rx-jitter-every 3.0`).
+- `edge_idle_reconnect_leak`: 45 s powered-off peer reconnect cycles + heap stability + recovery.
+- `edge_ds_device_initiated_reconnect`: Realistic DualSense (`0x01 -> 0x31` upgrade, strict Feature `0x08` drop trap, `0x80/0x81` busy->done handshake) with 2x controller-initiated outgoing reconnect cycles.
+- `edge_theatre_u_device_initiated_reconnect`: Sony BRAVIA Theatre U profile (`--profile theatre-u`: AVRCP Target/Controller + HFP HF + AVDTP DelayReport) with headphone-initiated outgoing ACL + AVDTP reconnect.
+- `edge_real_devices_coex_reconnect_race`: Simultaneous Theatre U + DualSense 500 Hz device-initiated outgoing reconnect race followed by 10 s 48 kHz broadband music.
 - `stress_coex_soak`: Sustained concurrent LDAC 44.1 kHz + DualSense 500 Hz soak (`--soak-duration`).
 - `stress_poll_sweep`: Coexistence sweep across `250hz`, `500hz`, and `750hz` DualSense USB polling rates.
 - `stress_coex_750hz_burst`: High-rate 750 Hz DualSense + LDAC 44.1 kHz coexistence stress.
 
 ---
+
+### Realistic Emulator Flags
+- **AX210 (`bumble_a2dp_sink.py`)**: Defaults to `--profile theatre-u` (name `"BRAVIA Theatre U"`, CoD `0x240414`, AVRCP + HFP HF + AVDTP DelayReport enabled). Use `--profile generic` for legacy minimal sink mode, `--no-avrcp` / `--no-hfp` / `--no-delay-report` to toggle services, and `--reconnect-to <BD_ADDR> --initiate-avdtp` for headphone-initiated reconnects.
+- **UB500 (`bumble_dualsense.py`)**: Starts in basic 10-byte `0x01` mode until M62 sends `GET_REPORT 0x05`, drops ACL with reason `0x13` if forbidden `SET_REPORT Feature 0x08` arrives, simulates `0x80/0x81` busy->done polling, validates `0x31`/`0x39` CRCs, and supports `--reconnect-to <BD_ADDR>`, `--start-in-31`, `--no-strict-feat-08`, `--headset-plugged`, `--toggle-mute-after`, and `--abrupt-disconnect-after`.
 
 ## Build, HID-OTA Flash & Recovery
 
