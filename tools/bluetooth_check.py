@@ -6,11 +6,42 @@ import os
 import struct
 import time
 if __package__:
-    from .usb_hid_check import HidPort
+    from .usb_hid_check import HidPort, read_mic_state, read_profile_state
     from .usb_device_check import _request, read_device_state
 else:
-    from usb_hid_check import HidPort
+    from usb_hid_check import HidPort, read_mic_state, read_profile_state
     from usb_device_check import _request, read_device_state
+
+
+def build_sink_profile_snapshot(radio_st, audio_metrics=None, mic_st=None, profile_st=None):
+    """Build a calibration JSON snapshot from a live connected headphone for Bumble emulation."""
+    audio_metrics = audio_metrics or {}
+    mic_st = mic_st or {}
+    profile_st = profile_st or {}
+    active_codec = str(profile_st.get("active_codec", profile_st.get("codec", "auto"))).lower()
+    if active_codec in ("ldac", "aac", "sbc"):
+        codecs_arg = f"{active_codec},sbc" if active_codec != "sbc" else "sbc"
+    else:
+        codecs_arg = "ldac,aac,sbc"
+    cmd_parts = [
+        "--profile", "theatre-u",
+        "--codecs", codecs_arg,
+    ]
+    if not audio_metrics.get("avrcp_connected", False):
+        cmd_parts.append("--no-avrcp")
+    return {
+        "headphone": radio_st.get("headphone", ""),
+        "streaming": bool(radio_st.get("streaming", False)),
+        "active_codec": active_codec,
+        "ldac_eqmid": audio_metrics.get("ldac_eqmid"),
+        "last_tx_error": audio_metrics.get("last_tx_error"),
+        "avrcp_connected": bool(audio_metrics.get("avrcp_connected", False)),
+        "avrcp_volume": audio_metrics.get("avrcp_volume"),
+        "hfp_slc": bool(audio_metrics.get("hfp_slc", mic_st.get("hfp_slc", False))),
+        "sco_active": bool(audio_metrics.get("sco_active", mic_st.get("sco_active", False))),
+        "sco_msbc": bool(audio_metrics.get("sco_msbc", mic_st.get("sco_msbc", False))),
+        "recommended_bumble_args": cmd_parts,
+    }
 
 
 def address(value):
@@ -52,6 +83,7 @@ def main():
     actions.add_argument("--pair-audio", type=address)
     actions.add_argument("--disconnect", type=address)
     parser.add_argument("--wait", type=float, default=0, help="seconds to observe connection progress")
+    parser.add_argument("--export-sink-profile", default="", help="write live headphone calibration snapshot JSON to PATH")
     args = parser.parse_args()
     with HidPort(args.device) as port:
         if args.scan:
@@ -77,6 +109,20 @@ def main():
             if time.monotonic() >= deadline: break
             time.sleep(min(2, deadline-time.monotonic()))
         print(read_device_state(port, sequence=200), flush=True)
+        if args.export_sink_profile:
+            if __package__:
+                from .usb_audio_check import read_audio_metrics
+            else:
+                from usb_audio_check import read_audio_metrics
+            snap = build_sink_profile_snapshot(
+                radio_state(port),
+                read_audio_metrics(port),
+                read_mic_state(port),
+                read_profile_state(port, sequence=201),
+            )
+            with open(args.export_sink_profile, "w", encoding="utf-8") as fh:
+                json.dump(snap, fh, indent=2)
+            print(json.dumps(snap, indent=2), flush=True)
 
 
 if __name__ == "__main__":

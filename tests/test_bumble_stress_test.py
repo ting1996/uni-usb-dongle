@@ -146,8 +146,24 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         self.assertIn("edge_theatre_u_overrun_underrun_ldac_48k", bst.EDGE_SCENARIOS)
         self.assertIn("edge_theatre_u_overrun_underrun_aac_mtu679", bst.EDGE_SCENARIOS)
         self.assertIn("edge_theatre_u_ldac_96k_rf_burst", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_theatre_u_hfp_sco_a2dp_resume", bst.EDGE_SCENARIOS)
         self.assertIn("stress_rapid_reconnect_heap_leak", bst.STRESS_SCENARIOS)
         self.assertIn("stress_overnight_soak", bst.STRESS_SCENARIOS)
+
+    def test_build_sink_profile_snapshot(self):
+        import bluetooth_check as btc
+
+        snap = btc.build_sink_profile_snapshot(
+            {"headphone": "50:5E:5C:EC:C1:23", "streaming": True},
+            {"avrcp_connected": True, "avrcp_volume": 80, "ldac_eqmid": 2, "last_tx_error": 0, "hfp_slc": True, "sco_active": False, "sco_msbc": True},
+            {},
+            {"active_codec": "ldac"},
+        )
+        self.assertEqual(snap["headphone"], "50:5E:5C:EC:C1:23")
+        self.assertEqual(snap["active_codec"], "ldac")
+        self.assertEqual(snap["ldac_eqmid"], 2)
+        self.assertIn("--profile", snap["recommended_bumble_args"])
+        self.assertIn("ldac,sbc", snap["recommended_bumble_args"])
 
     def test_parse_args_defaults(self):
         args = bst.parse_args(["--suite", "stress", "--cycles", "2", "--soak-duration", "45"])

@@ -109,6 +109,11 @@ runs:
           exit 1
         fi
 
+        python3 tools/firmware_budget_check.py \
+          --elf "${BUILD_OUT}/uni_usb_dongle_bl616.elf" \
+          --bin "${APP_BIN}" \
+          --build-dir "firmware/build"
+
         OUT_DIR="${{ inputs.out-dir }}"
         mkdir -p "${OUT_DIR}"
         for f in \

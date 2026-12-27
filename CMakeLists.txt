@@ -9,11 +9,21 @@ project(uni_usb_dongle VERSION 2.0.5 LANGUAGES C)
 
 include(CTest)
 
+option(DONGLE_ENABLE_SANITIZERS "Enable ASan + UBSan on host C11 targets (GCC/Clang)" OFF)
+
+function(dongle_apply_sanitizers target)
+    if(DONGLE_ENABLE_SANITIZERS AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
 add_library(dongle_core
     src/core/a2dp_packetizer.c
     src/core/a2dp_source.c
     src/core/audio_pacer.c
     src/core/audio_stream.c
+    src/core/bt_peer_policy.c
     src/core/device_blocklist.c
     src/core/device_catalog.c
     src/core/dualsense.c
@@ -35,6 +45,72 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(dongle_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 elseif(MSVC)
     target_compile_options(dongle_core PUBLIC /experimental:c11atomics PRIVATE /W4)
+endif()
+dongle_apply_sanitizers(dongle_core)
+
+set(DONGLE_VO_AACENC_SOURCES
+    third_party/vo-aacenc/common/cmnMemory.c
+    third_party/vo-aacenc/aacenc/basic_op/basicop2.c
+    third_party/vo-aacenc/aacenc/basic_op/oper_32b.c
+    third_party/vo-aacenc/aacenc/src/aac_rom.c
+    third_party/vo-aacenc/aacenc/src/aacenc.c
+    third_party/vo-aacenc/aacenc/src/aacenc_core.c
+    third_party/vo-aacenc/aacenc/src/adj_thr.c
+    third_party/vo-aacenc/aacenc/src/band_nrg.c
+    third_party/vo-aacenc/aacenc/src/bit_cnt.c
+    third_party/vo-aacenc/aacenc/src/bitbuffer.c
+    third_party/vo-aacenc/aacenc/src/bitenc.c
+    third_party/vo-aacenc/aacenc/src/block_switch.c
+    third_party/vo-aacenc/aacenc/src/channel_map.c
+    third_party/vo-aacenc/aacenc/src/dyn_bits.c
+    third_party/vo-aacenc/aacenc/src/grp_data.c
+    third_party/vo-aacenc/aacenc/src/interface.c
+    third_party/vo-aacenc/aacenc/src/line_pe.c
+    third_party/vo-aacenc/aacenc/src/memalign.c
+    third_party/vo-aacenc/aacenc/src/ms_stereo.c
+    third_party/vo-aacenc/aacenc/src/pre_echo_control.c
+    third_party/vo-aacenc/aacenc/src/psy_configuration.c
+    third_party/vo-aacenc/aacenc/src/psy_main.c
+    third_party/vo-aacenc/aacenc/src/qc_main.c
+    third_party/vo-aacenc/aacenc/src/quantize.c
+    third_party/vo-aacenc/aacenc/src/sf_estim.c
+    third_party/vo-aacenc/aacenc/src/spreading.c
+    third_party/vo-aacenc/aacenc/src/stat_bits.c
+    third_party/vo-aacenc/aacenc/src/tns.c
+    third_party/vo-aacenc/aacenc/src/transform.c
+)
+if(BUILD_TESTING)
+    add_library(dongle_codecs STATIC
+        third_party/libldac/src/ldaclib.c
+        third_party/libldac/src/ldacBT.c
+        third_party/libopenaptx/openaptx.c
+        ${DONGLE_VO_AACENC_SOURCES}
+    )
+    target_include_directories(dongle_codecs PUBLIC
+        third_party/libldac/inc
+        third_party/libopenaptx
+        third_party/vo-aacenc/common/include
+        third_party/vo-aacenc/aacenc/inc
+        third_party/vo-aacenc/aacenc/basic_op
+    )
+    target_compile_definitions(dongle_codecs PRIVATE __unused= _32BIT_FIXED_POINT=1)
+    if(MSVC)
+        target_include_directories(dongle_codecs PRIVATE tests/codec_stubs/msvc)
+        target_compile_definitions(dongle_codecs PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(dongle_codecs PRIVATE
+            /W0 "/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/codec_stubs/msvc_compat.h")
+    elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(dongle_codecs PRIVATE
+            -O2 -Wno-unused-parameter -Wno-sign-compare -Wno-unused-variable
+            -Wno-unused-but-set-variable -Wno-implicit-fallthrough)
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(dongle_codecs PRIVATE -Wno-maybe-uninitialized)
+        endif()
+        if(DONGLE_ENABLE_SANITIZERS)
+            target_compile_options(dongle_codecs PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+            target_link_options(dongle_codecs PRIVATE -fsanitize=address)
+        endif()
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -181,4 +257,48 @@ if(BUILD_TESTING)
         target_compile_options(hfp_ag_test PRIVATE /W4)
     endif()
     add_test(NAME hfp_ag COMMAND hfp_ag_test)
+
+    add_executable(bt_peer_policy_test tests/bt_peer_policy_test.c)
+    target_link_libraries(bt_peer_policy_test PRIVATE dongle_core)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(bt_peer_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    elseif(MSVC)
+        target_compile_options(bt_peer_policy_test PRIVATE /W4)
+    endif()
+    add_test(NAME bt_peer_policy COMMAND bt_peer_policy_test)
+
+    add_executable(a2dp_encoder_pipeline_test
+        tests/a2dp_encoder_pipeline_test.c
+        firmware/src/a2dp_encoder.c
+    )
+    target_include_directories(a2dp_encoder_pipeline_test PRIVATE
+        tests/codec_stubs
+        firmware/include
+        include
+        third_party/libldac/inc
+        third_party/libopenaptx
+        third_party/vo-aacenc/common/include
+        third_party/vo-aacenc/aacenc/inc
+        third_party/vo-aacenc/aacenc/basic_op
+    )
+    target_link_libraries(a2dp_encoder_pipeline_test PRIVATE dongle_core dongle_codecs)
+    if(NOT MSVC)
+        target_link_libraries(a2dp_encoder_pipeline_test PRIVATE m)
+    else()
+        target_compile_definitions(a2dp_encoder_pipeline_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(a2dp_encoder_pipeline_test PRIVATE /W3)
+    endif()
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(a2dp_encoder_pipeline_test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME a2dp_encoder_pipeline COMMAND a2dp_encoder_pipeline_test)
+
+    foreach(san_target
+        dualsense_test dualsense_haptics_test dualsense_audio_test hid_transport_test
+        usb_gamepad_backend_test usb_profiles_test output_profile_test audio_stream_test
+        audio_pacer_test device_catalog_test gamepad_router_test usb_ota_protocol_test
+        settings_codec_test device_blocklist_test prefs_codec_test a2dp_packetizer_test
+        a2dp_source_test hfp_ag_test bt_peer_policy_test a2dp_encoder_pipeline_test)
+        dongle_apply_sanitizers(${san_target})
+    endforeach()
 endif()

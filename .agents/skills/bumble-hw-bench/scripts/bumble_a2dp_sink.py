@@ -277,6 +277,33 @@ class SinkJitterBufferModel:
 
 
 @dataclass
+class AsyncRxStallGate:
+    """Non-blocking async RF stall gate that queues RTP packets without freezing asyncio."""
+
+    active: bool = False
+    _queue: list[Any] = field(default_factory=list)
+
+    def submit(self, packet: Any, sink_cb: Any) -> bool:
+        """Return True if packet was delivered immediately, False if queued during a stall."""
+        if self.active:
+            self._queue.append(packet)
+            return False
+        sink_cb(packet)
+        return True
+
+    def begin_stall(self) -> None:
+        self.active = True
+
+    def end_stall_and_drain(self, sink_cb: Any) -> int:
+        self.active = False
+        pending = self._queue
+        self._queue = []
+        for pkt in pending:
+            sink_cb(pkt)
+        return len(pending)
+
+
+@dataclass
 class StreamTelemetry:
     codec: str = "unknown"
     sample_rate_hz: int = 44100
@@ -290,6 +317,10 @@ class StreamTelemetry:
     window_bytes: int = 0
     prev_seq: int | None = None
     prev_ts: int | None = None
+    prev_payload: bytes | None = None
+    identical_payload_run: int = 0
+    max_identical_payload_run: int = 0
+    zero_payload_packets: int = 0
     seq_gaps: int = 0
     out_of_order: int = 0
     ts_anomalies: int = 0
@@ -313,6 +344,10 @@ class StreamTelemetry:
         self.window_bytes = 0
         self.prev_seq = None
         self.prev_ts = None
+        self.prev_payload = None
+        self.identical_payload_run = 0
+        self.max_identical_payload_run = 0
+        self.zero_payload_packets = 0
         self.seq_gaps = 0
         self.out_of_order = 0
         self.ts_anomalies = 0
@@ -332,16 +367,31 @@ class StreamTelemetry:
             return
         if self.codec == "ldac":
             frame_count = payload[0] & 0x0F
-            if frame_count == 0 or len(payload) < 2 or payload[1] != 0xAA:
+            if frame_count == 0 or len(payload) < 2 + frame_count * 16 or payload[1] != 0xAA:
                 self.codec_errors += 1
+            body = payload[2:]
         elif self.codec == "aac":
             # LATM AudioMuxElement: bit 0 (MSB of byte 0) is useSameStreamMux == 0
             if len(payload) < 5 or (payload[0] & 0x80) != 0:
                 self.codec_errors += 1
+            body = payload[1:]
         elif self.codec == "sbc":
             frame_count = payload[0] & 0x0F
-            if frame_count == 0 or len(payload) < 2 or payload[1] != 0x9C:
+            if frame_count == 0 or len(payload) < 2 + frame_count * 16 or payload[1] != 0x9C:
                 self.codec_errors += 1
+            body = payload[2:]
+        else:
+            body = payload
+
+        if body and not any(body):
+            self.zero_payload_packets += 1
+        if self.prev_payload is not None and payload == self.prev_payload:
+            self.identical_payload_run += 1
+        else:
+            self.identical_payload_run = 1
+        self.prev_payload = payload
+        if self.identical_payload_run > self.max_identical_payload_run:
+            self.max_identical_payload_run = self.identical_payload_run
 
     def on_rtp_packet(self, rtp_packet: Any) -> None:
         now = time.perf_counter()
@@ -452,6 +502,8 @@ class StreamTelemetry:
             "ts_anomalies": self.ts_anomalies,
             "stutters": self.stutters,
             "codec_errors": self.codec_errors,
+            "zero_payload_packets": self.zero_payload_packets,
+            "max_identical_payload_run": self.max_identical_payload_run,
             "rtp_drift_ppm": round(rtp_drift_ppm, 1),
             "sink_underruns": jb_sum["underruns"],
             "sink_underrun_ms": jb_sum["underrun_ms"],
@@ -497,13 +549,19 @@ async def run_sink(args: argparse.Namespace) -> int:
         "volume": 64,
         "volume_changes": 0,
         "key_events": 0,
+        "activity_events": 0,
     }
     hfp_state: dict[str, Any] = {
         "enabled": settings["enable_hfp"],
         "connected": False,
         "slc_ready": False,
+        "negotiated_codec": "",
+        "sco_requests": 0,
+        "sco_connections": 0,
+        "sco_disconnections": 0,
         "errors": 0,
     }
+    rx_stall_gate = AsyncRxStallGate()
     peer_info: dict[str, Any] = {"bd_addr": "", "reconnected_outgoing": False}
 
     print(f"[BUMBLE] Opening transport: {args.transport}", flush=True)
@@ -597,6 +655,14 @@ async def run_sink(args: argparse.Namespace) -> int:
                     async def _run_slc() -> None:
                         try:
                             hf_proto = hfp.HfProtocol(dlc, hf_config)
+
+                            def _on_codec_neg(codec: Any) -> None:
+                                name = "msbc" if codec == hfp.AudioCodec.MSBC else "cvsd"
+                                hfp_state["negotiated_codec"] = name
+                                print(f"[HFP] Codec negotiated: {name}", flush=True)
+
+                            if hasattr(hf_proto, "EVENT_CODEC_NEGOTIATION"):
+                                hf_proto.on(hf_proto.EVENT_CODEC_NEGOTIATION, _on_codec_neg)
                             await hf_proto.initiate_slc()
                             hfp_state["slc_ready"] = True
                             print("[HFP] SLC ready", flush=True)
@@ -732,8 +798,31 @@ async def run_sink(args: argparse.Namespace) -> int:
                                 if stop_event.is_set() or active_conn is None:
                                     break
                                 sink_events["rx_jitter_events"] += 1
-                                print(f"[AVDTP] Injected RX jitter {jitter_ms:.0f}ms", flush=True)
-                                time.sleep(jitter_ms / 1000.0)
+                                print(f"[AVDTP] Injected async RX jitter {jitter_ms:.0f}ms", flush=True)
+                                rx_stall_gate.begin_stall()
+                                try:
+                                    await asyncio.sleep(jitter_ms / 1000.0)
+                                finally:
+                                    rx_stall_gate.end_stall_and_drain(telemetry.on_rtp_packet)
+                        except Exception:
+                            rx_stall_gate.end_stall_and_drain(telemetry.on_rtp_packet)
+
+                    async def _avrcp_activity_loop(every_s: float) -> None:
+                        try:
+                            vol = int(avrcp_state["volume"])
+                            while not stop_event.is_set() and active_conn is not None:
+                                await asyncio.sleep(every_s)
+                                if stop_event.is_set() or active_conn is None:
+                                    break
+                                if avrcp_proto is not None and avrcp_state["connected"]:
+                                    vol = 72 if vol != 72 else 64
+                                    try:
+                                        avrcp_state["volume"] = vol
+                                        if hasattr(avrcp_proto, "notify_volume_changed"):
+                                            await avrcp_proto.notify_volume_changed(vol)
+                                        avrcp_state["activity_events"] += 1
+                                    except Exception:
+                                        pass
                         except Exception:
                             pass
 
@@ -782,6 +871,8 @@ async def run_sink(args: argparse.Namespace) -> int:
                                 action_tasks.append(asyncio.create_task(_abrupt_disconnect_after(args.abrupt_disconnect_after)))
                             if args.rx_jitter_ms > 0:
                                 action_tasks.append(asyncio.create_task(_rx_jitter_loop(args.rx_jitter_ms, args.rx_jitter_every)))
+                            if args.avrcp_activity_every > 0:
+                                action_tasks.append(asyncio.create_task(_avrcp_activity_loop(args.avrcp_activity_every)))
 
                     duration_scheduled = False
 
@@ -791,7 +882,7 @@ async def run_sink(args: argparse.Namespace) -> int:
                             duration_scheduled = True
                             loop = asyncio.get_running_loop()
                             loop.call_later(args.duration, stop_event.set)
-                        telemetry.on_rtp_packet(rtp_packet)
+                        rx_stall_gate.submit(rtp_packet, telemetry.on_rtp_packet)
 
                     def on_suspend() -> None:
                         telemetry.on_stream_pause()
@@ -832,6 +923,52 @@ async def run_sink(args: argparse.Namespace) -> int:
 
         device.on("connection", on_connection)
         device.on("connection_failure", lambda err: print(f"[BT] Connection failed: {err}", flush=True))
+
+        def on_sco_request(connection: Any, link_type: Any) -> None:
+            hfp_state["sco_requests"] += 1
+            is_msbc = hfp_state["negotiated_codec"] in ("", "msbc")
+            print(
+                f"[HFP] SCO request from {connection.peer_address} link_type={link_type} "
+                f"accepting codec={'msbc' if is_msbc else 'cvsd'}",
+                flush=True,
+            )
+
+            async def _accept_sco() -> None:
+                try:
+                    await device.send_command(
+                        hci.HCI_Accept_Synchronous_Connection_Request_Command(
+                            bd_addr=connection.peer_address,
+                            transmit_bandwidth=8000,
+                            receive_bandwidth=8000,
+                            max_latency=13 if is_msbc else 12,
+                            voice_setting=0x0063 if is_msbc else 0x0060,
+                            retransmission_effort=2,
+                            packet_type=0x0388,
+                        )
+                    )
+                except Exception as exc:
+                    hfp_state["errors"] += 1
+                    print(f"[HFP] Accept SCO failed: {exc}", flush=True)
+
+            action_tasks.append(asyncio.create_task(_accept_sco()))
+
+        def on_sco_connection(sco_conn: Any) -> None:
+            hfp_state["sco_connections"] += 1
+            print(f"[HFP] SCO connected handle=0x{getattr(sco_conn, 'handle', 0):04x}", flush=True)
+            if hasattr(sco_conn, "on"):
+                def _on_sco_disconn(reason: Any) -> None:
+                    hfp_state["sco_disconnections"] += 1
+                    print(f"[HFP] SCO disconnected reason={reason}", flush=True)
+                sco_conn.on("disconnection", _on_sco_disconn)
+
+        try:
+            device.on(device.EVENT_SCO_REQUEST, on_sco_request)
+        except Exception:
+            pass
+        try:
+            device.on("sco_connection", on_sco_connection)
+        except Exception:
+            pass
 
         async def _outgoing_reconnect(target_addr: str, delay_s: float) -> None:
             nonlocal active_conn
@@ -986,6 +1123,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--jitter-target-ms", type=float, default=90.0, help="Sink playout jitter-buffer prime target in ms (default: 90)")
     parser.add_argument("--clock-drift-ppm", type=float, default=0.0, help="Simulated sink crystal clock drift in ppm (default: 0)")
     parser.add_argument("--periodic-delay-report-every", type=float, default=0.0, help="Send periodic AVDTP DelayReport every N seconds during stream (0 = disabled)")
+    parser.add_argument("--avrcp-activity-every", type=float, default=0.0, help="Send periodic AVRCP volume activity every N seconds while connected (0 = disabled)")
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds to capture after stream START (0 = wait forever)")
     parser.add_argument("--timeout", type=float, default=0.0, help="Overall timeout in seconds (0 = no timeout)")
     parser.add_argument("--report", default="", help="Optional path to write JSON summary report")

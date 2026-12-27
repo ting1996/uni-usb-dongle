@@ -31,19 +31,24 @@ if __package__:
     from .uart_monitor import open_uart
     from .usb_audio_check import (
         _winmm_wave_types,
+        find_windows_wavein_device,
         find_windows_waveout_device,
         play_pcm_windows,
         read_audio_metrics,
+        record_pcm_windows,
     )
     from .usb_device_check import _request
     from .usb_hid_check import (
         CODEC_IDS,
         DS_POLL_IDS,
         HidPort,
+        MIC_SOURCE_IDS,
         PROFILE_IDS,
         read_dualsense_metrics,
+        read_mic_state,
         read_profile_state,
         remove_audio,
+        set_mic_source,
         set_profile,
     )
 else:
@@ -51,19 +56,24 @@ else:
     from uart_monitor import open_uart
     from usb_audio_check import (
         _winmm_wave_types,
+        find_windows_wavein_device,
         find_windows_waveout_device,
         play_pcm_windows,
         read_audio_metrics,
+        record_pcm_windows,
     )
     from usb_device_check import _request
     from usb_hid_check import (
         CODEC_IDS,
         DS_POLL_IDS,
         HidPort,
+        MIC_SOURCE_IDS,
         PROFILE_IDS,
         read_dualsense_metrics,
+        read_mic_state,
         read_profile_state,
         remove_audio,
+        set_mic_source,
         set_profile,
     )
 
@@ -113,6 +123,7 @@ EDGE_SCENARIOS = (
     "edge_theatre_u_overrun_underrun_ldac_48k",
     "edge_theatre_u_overrun_underrun_aac_mtu679",
     "edge_theatre_u_ldac_96k_rf_burst",
+    "edge_theatre_u_hfp_sco_a2dp_resume",
 )
 STRESS_SCENARIOS = (
     "stress_coex_soak",
@@ -820,6 +831,7 @@ class HardwareTestRunner:
         jitter_target_ms: float = 90.0,
         clock_drift_ppm: float = 0.0,
         periodic_delay_report_every: float = 0.0,
+        avrcp_activity_every: float = 0.0,
     ) -> BumbleProcess:
         report_path = self._report_file(f"ax210_{tag}")
         cmd = [
@@ -874,6 +886,8 @@ class HardwareTestRunner:
             cmd.extend(["--clock-drift-ppm", str(clock_drift_ppm)])
         if periodic_delay_report_every > 0:
             cmd.extend(["--periodic-delay-report-every", str(periodic_delay_report_every)])
+        if avrcp_activity_every > 0:
+            cmd.extend(["--avrcp-activity-every", str(avrcp_activity_every)])
         proc = BumbleProcess(cmd, report_path, f"AX210({codecs})")
         proc.start(ready_timeout=self.args.ready_timeout)
         return proc
@@ -2079,6 +2093,83 @@ class HardwareTestRunner:
             return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
         finally:
             ax210.stop()
+
+    def scenario_edge_theatre_u_hfp_sco_a2dp_resume(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_theatre_u_hfp_sco_a2dp_resume (5s music -> 3s HFP mic SCO -> 8s music resume)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=256)
+        prev_mic_source: int | None = None
+        try:
+            with HidPort(self.args.device) as port:
+                prev_mic = read_mic_state(port, sequence=256)
+                if prev_mic is not None:
+                    prev_mic_source = int(prev_mic.get("configured_source", MIC_SOURCE_IDS["off"]))
+                    if prev_mic_source != MIC_SOURCE_IDS["headphone"]:
+                        set_mic_source(port, MIC_SOURCE_IDS["headphone"], sequence=257)
+        except Exception as exc:
+            print(f"[EDGE] mic source switch warning: {exc}", flush=True)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=24.0,
+            timeout=85.0,
+            tag="tu_sco_resume",
+            profile="theatre-u",
+            media_mtu=895,
+            jitter_buf_ms=180.0,
+            jitter_target_ms=90.0,
+            avrcp_activity_every=3.0,
+            exit_on_disconnect=True,
+        )
+        failures: list[str] = []
+        mic_bytes = 0
+        mic_opened = False
+        try:
+            self._pair_audio_and_wait(ax210)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U AVDTP open before HFP SCO resume test",
+                procs=[ax210],
+            )
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(5.0, rate=48000)
+
+            try:
+                mic_id, _mic_name = find_windows_wavein_device()
+                mic_opened = True
+                pcm_mic = record_pcm_windows(mic_id, seconds=3.0, sample_rate=16000, channels=1)
+                mic_bytes = len(pcm_mic)
+            except Exception as exc:
+                print(f"[EDGE] waveIn mic probe warning: {exc}", flush=True)
+            time.sleep(2.0)
+
+            _ = play_music_on_dongle(8.0, rate=48000)
+            expected_bytes = int(round(13.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            hfp_info = (ax_report or {}).get("hfp", {})
+            if mic_opened and hfp_info.get("slc_ready") and int(hfp_info.get("sco_connections", 0)) < 1:
+                failures.append(
+                    f"AX210 HFP SCO did not connect during mic capture (sco_requests={hfp_info.get('sco_requests', 0)}, sco_connections={hfp_info.get('sco_connections', 0)})"
+                )
+            return failures, {
+                "deltas": deltas,
+                "expected_pcm_bytes": expected_bytes,
+                "mic_opened": mic_opened,
+                "mic_bytes": mic_bytes,
+                "ax210": ax_report,
+            }
+        finally:
+            ax210.stop()
+            if prev_mic_source is not None and prev_mic_source != MIC_SOURCE_IDS["headphone"]:
+                try:
+                    with HidPort(self.args.device) as port:
+                        set_mic_source(port, prev_mic_source, sequence=258)
+                except Exception as exc:
+                    print(f"[EDGE] mic source restore warning: {exc}", flush=True)
 
     def scenario_stress_rapid_reconnect_heap_leak(self) -> tuple[list[str], dict[str, Any]]:
         cycles = max(5, int(self.args.cycles))

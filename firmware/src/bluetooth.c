@@ -2,6 +2,7 @@
 #include "dongle/a2dp_codec.h"
 #include "dongle/a2dp_encoder.h"
 #include "dongle/a2dp_source.h"
+#include "dongle/bt_peer_policy.h"
 #include "dongle/dualsense.h"
 #include "dongle/dualsense_mic.h"
 #include "dongle/hfp_ag.h"
@@ -220,22 +221,16 @@ static peer_t *peer_address(const bt_addr_t *address)
 { for (unsigned i = 0; i < PEERS; ++i) if (!memcmp(peers[i].address.val, address->val, 6)) return &peers[i]; return NULL; }
 static peer_t *alloc_idle_peer_locked(bool is_audio)
 {
-    for (unsigned pass = 0U; pass < 3U; ++pass) {
-        for (unsigned i = 0U; i < PEERS; ++i) {
-            if (peers[i].conn || peers[i].connecting ||
-                peers[i].control.chan.conn || peers[i].interrupt.chan.conn) {
-                continue;
-            }
-            if (pass == 0U && peers[i].saved) {
-                continue;
-            }
-            if (pass == 1U && peers[i].role != (is_audio ? 1U : 0U)) {
-                continue;
-            }
-            return &peers[i];
-        }
+    dongle_bt_peer_slot_info_t slots[PEERS];
+    for (unsigned i = 0U; i < PEERS; ++i) {
+        slots[i].busy = (peers[i].conn != NULL) || peers[i].connecting ||
+                        (peers[i].control.chan.conn != NULL) ||
+                        (peers[i].interrupt.chan.conn != NULL);
+        slots[i].saved = peers[i].saved;
+        slots[i].role = peers[i].role;
     }
-    return NULL;
+    const int idx = dongle_bt_select_idle_peer(slots, PEERS, is_audio);
+    return (idx >= 0) ? &peers[idx] : NULL;
 }
 static peer_t *channel_peer(struct bt_l2cap_chan *chan)
 {
@@ -939,15 +934,7 @@ static struct bt_sdp_record hid_host_record = BT_SDP_RECORD(hid_host_attrs);
 
 static uint32_t next_retry_delay_ms(peer_t *p)
 {
-    const uint8_t exp = p->retry_backoff_exp < 3U ? p->retry_backoff_exp : 3U;
-    uint32_t delay_ms = 10000U << exp;
-    if (delay_ms > 60000U) {
-        delay_ms = 60000U;
-    }
-    if (p->retry_backoff_exp < 3U) {
-        ++p->retry_backoff_exp;
-    }
-    return delay_ms;
+    return dongle_bt_next_retry_delay_ms(&p->retry_backoff_exp);
 }
 
 static void connected(struct bt_conn *conn, uint8_t err)
@@ -1902,9 +1889,15 @@ static int configure_qos(struct bt_conn *connection, bool is_audio)
 /* Radio task only: issues synchronous HCI commands. */
 static void manage_role(peer_t *p, struct bt_conn *connection)
 {
-    if (!p->role_stage) return;
-    if (connection->role == BT_HCI_ROLE_MASTER) {
-        p->role_stage = 0;
+    const TickType_t now = xTaskGetTickCount();
+    const uint8_t prev_stage = p->role_stage;
+    uint32_t deadline = (uint32_t)p->role_deadline;
+    const dongle_bt_role_action_t action = dongle_bt_role_step(
+        &p->role_stage, &deadline, (uint32_t)now, (uint32_t)pdMS_TO_TICKS(1000),
+        connection->role == BT_HCI_ROLE_MASTER, p->authenticated);
+    p->role_deadline = (TickType_t)deadline;
+
+    if (action == DONGLE_BT_ROLE_ACTION_BECAME_CENTRAL) {
         const bool is_audio = p->role != 0U;
         int err = keep_central(connection);
         int qos_err = configure_qos(connection, is_audio);
@@ -1914,31 +1907,26 @@ static void manage_role(peer_t *p, struct bt_conn *connection)
                p->role, err, qos_err, pkt_err, lsto_err);
         return;
     }
-    const TickType_t now = xTaskGetTickCount();
-    if ((int32_t)(now - p->role_deadline) < 0) return;
-    switch (p->role_stage) {
-    case 1:
-    case 3: {
-        /* A first attempt can collide with the peer's own authentication;
-         * retry once after it completes (encryption pause is handled by LM). */
-        if (p->role_stage == 3 && !p->authenticated) return;
+    if (action == DONGLE_BT_ROLE_ACTION_REQUEST_CENTRAL) {
         (void)allow_role_switch(connection);
         int err = request_central(&p->address);
-        p->role_deadline = now + pdMS_TO_TICKS(1000);
         if (err) {
             printf("[RADIO] role switch request role=%u err=%d\r\n", p->role, err);
-            p->role_stage = p->role_stage == 1 ? 3 : 0;
-        } else {
-            ++p->role_stage;
         }
-        break;
+        if (dongle_bt_role_on_request_result(&p->role_stage, err) ==
+            DONGLE_BT_ROLE_ACTION_REMAINS_PERIPHERAL) {
+            const bool is_audio = p->role != 0U;
+            (void)configure_packet_type(connection, is_audio);
+            (void)configure_supervision_timeout(connection, is_audio);
+            printf("[RADIO] remains peripheral role=%u; audio may drop out\r\n", p->role);
+        }
+        return;
     }
-    default:
-        printf("[RADIO] role switch timeout role=%u stage=%u\r\n", p->role, p->role_stage);
-        p->role_stage = p->role_stage == 2 ? 3 : 0;
-        break;
+    if (prev_stage != 0U && prev_stage != 1U && prev_stage != 3U &&
+        p->role_stage != prev_stage) {
+        printf("[RADIO] role switch timeout role=%u stage=%u\r\n", p->role, prev_stage);
     }
-    if (!p->role_stage) {
+    if (action == DONGLE_BT_ROLE_ACTION_REMAINS_PERIPHERAL) {
         const bool is_audio = p->role != 0U;
         (void)configure_packet_type(connection, is_audio);
         (void)configure_supervision_timeout(connection, is_audio);

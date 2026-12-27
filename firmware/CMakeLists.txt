@@ -84,6 +84,7 @@ set(APP_SOURCES
     ../src/core/a2dp_source.c
     ../src/core/audio_pacer.c
     ../src/core/audio_stream.c
+    ../src/core/bt_peer_policy.c
     ../src/core/device_blocklist.c
     ../src/core/device_catalog.c
     ../src/core/dualsense.c

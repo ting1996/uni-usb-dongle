@@ -176,6 +176,7 @@ class BumbleA2dpSinkEmulatorTests(unittest.TestCase):
                 "--jitter-target-ms", "80",
                 "--clock-drift-ppm", "150",
                 "--periodic-delay-report-every", "8",
+                "--avrcp-activity-every", "3.5",
             ]
         )
         self.assertEqual(args.reconnect_to, "AA:BB:CC:DD:EE:FF")
@@ -184,6 +185,37 @@ class BumbleA2dpSinkEmulatorTests(unittest.TestCase):
         self.assertEqual(args.jitter_target_ms, 80.0)
         self.assertEqual(args.clock_drift_ppm, 150.0)
         self.assertEqual(args.periodic_delay_report_every, 8.0)
+        self.assertEqual(args.avrcp_activity_every, 3.5)
+
+    def test_async_rx_stall_gate_and_payload_continuity(self):
+        delivered: list[int] = []
+        gate = a2dp_sink.AsyncRxStallGate()
+        self.assertTrue(gate.submit(1, delivered.append))
+        gate.begin_stall()
+        self.assertFalse(gate.submit(2, delivered.append))
+        self.assertFalse(gate.submit(3, delivered.append))
+        self.assertEqual(delivered, [1])
+        drained = gate.end_stall_and_drain(delivered.append)
+        self.assertEqual(drained, 2)
+        self.assertEqual(delivered, [1, 2, 3])
+
+        class _Pkt:
+            def __init__(self, seq: int, ts: int, payload: bytes) -> None:
+                self.sequence_number = seq
+                self.timestamp = ts
+                self.payload = payload
+
+        tel = a2dp_sink.StreamTelemetry()
+        tel.reset_for_codec("ldac", sample_rate_hz=44100)
+        zero_ldac = bytes([0x01, 0xAA]) + b"\x00" * 32
+        good_ldac = bytes([0x01, 0xAA]) + b"\x12\x34" * 16
+        tel.on_rtp_packet(_Pkt(1, 0, zero_ldac))
+        tel.on_rtp_packet(_Pkt(2, 128, zero_ldac))
+        tel.on_rtp_packet(_Pkt(3, 256, good_ldac))
+        summary = tel.summary()
+        self.assertEqual(summary["codec_errors"], 0)
+        self.assertEqual(summary["zero_payload_packets"], 2)
+        self.assertEqual(summary["max_identical_payload_run"], 2)
 
     def test_sink_jitter_buffer_model_nominal_underrun_overrun_pause(self):
         # Nominal steady 20 ms packets -> 0 underruns, 0 overruns
