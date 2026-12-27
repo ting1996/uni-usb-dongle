@@ -6,6 +6,7 @@
 #include "dongle/dualsense.h"
 #include "dongle/dualsense_mic.h"
 #include "dongle/hfp_ag.h"
+#include "dongle/ldac_abr.h"
 #include "dongle/mic_pipeline.h"
 #include "dongle/output_profile.h"
 #include "dongle/usb_gamepad.h"
@@ -178,6 +179,8 @@ static uint8_t audio_target[6];
 static volatile bool restore_page_scan;
 static volatile bool page_scan_activity_dirty;
 static volatile bool a2dp_sig_open, a2dp_sig_connecting, a2dp_media_open, a2dp_media_connecting, a2dp_reconfig_pending, a2dp_ldac_mtu_blocked;
+static volatile uint8_t a2dp_last_tx_qdepth;
+static uint8_t a2dp_br_pkts_max = 4U;
 static SemaphoreHandle_t a2dp_media_lock;
 /* Explicitly armed diagnostic capture, read back over management HID. */
 static uint8_t media_capture[1024];
@@ -1495,6 +1498,7 @@ static void a2dp_media_connected(struct bt_l2cap_chan *chan)
     peer_t *p = find_peer(chan ? chan->conn : NULL);
     a2dp_media_connecting = false;
     a2dp_media_open = true;
+    a2dp_last_tx_qdepth = 0U;
     (void)dongle_a2dp_source_media_connected(&a2dp_src);
     if (p && p->role && a2dp_src.state == DONGLE_A2DP_STATE_OPEN) {
         p->audio_start_requested = false;
@@ -1510,6 +1514,7 @@ static void a2dp_media_disconnected(struct bt_l2cap_chan *chan)
     }
     a2dp_media_open = false;
     a2dp_media_connecting = false;
+    a2dp_last_tx_qdepth = 0U;
     a2dp_active_codec = 0xFFU;
     if (a2dp_media_lock != NULL) {
         xSemaphoreGive(a2dp_media_lock);
@@ -2747,8 +2752,25 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
     vTaskSuspendAll();
     if (conn->state != BT_CONN_CONNECTED || conn->tx_queue._queue.hdl == NULL) {
         q_err = -ENOTCONN;
-    } else if (uxQueueMessagesWaiting((QueueHandle_t)conn->tx_queue._queue.hdl) >= DONGLE_A2DP_TX_QUEUE_CAP) {
-        q_err = -ENOBUFS;
+    } else {
+        const UBaseType_t qlen = uxQueueMessagesWaiting((QueueHandle_t)conn->tx_queue._queue.hdl);
+        taskENTER_CRITICAL();
+        const uint32_t pnc = conn->pending_no_cb;
+        taskEXIT_CRITICAL();
+        if (bt_dev.br.pkts.sem.hdl != NULL) {
+            const UBaseType_t free_pkts =
+                uxSemaphoreGetCount((SemaphoreHandle_t)bt_dev.br.pkts.sem.hdl);
+            a2dp_last_tx_qdepth = dongle_ldac_abr_tx_qdepth(
+                (uint32_t)free_pkts, &a2dp_br_pkts_max, (uint32_t)qlen);
+        } else {
+            const uint32_t q_u32 = (uint32_t)qlen;
+            a2dp_last_tx_qdepth = (q_u32 >= 255U || pnc >= (255U - q_u32))
+                ? 255U
+                : (uint8_t)(pnc + q_u32);
+        }
+        if (qlen >= DONGLE_A2DP_TX_QUEUE_CAP) {
+            q_err = -ENOBUFS;
+        }
     }
     (void)xTaskResumeAll();
     if (q_err < 0) {
@@ -2771,6 +2793,10 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
     const int err = a2dp_send_l2cap(&a2dp_media_chan, pdu, len);
     bt_conn_unref(conn);
     return err;
+}
+uint8_t dongle_bluetooth_a2dp_tx_queue_depth(void)
+{
+    return a2dp_last_tx_qdepth;
 }
 void dongle_bluetooth_set_audio_codec(uint8_t codec)
 {

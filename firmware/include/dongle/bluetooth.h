@@ -43,6 +43,7 @@ bool dongle_bluetooth_send_dualsense_feature(
 bool dongle_bluetooth_dualsense_metrics(
     uint8_t slot, uint8_t out[DONGLE_DUALSENSE_METRICS_PAYLOAD_SIZE]);
 int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len);
+uint8_t dongle_bluetooth_a2dp_tx_queue_depth(void);
 void dongle_bluetooth_set_audio_codec(uint8_t codec);
 void dongle_bluetooth_set_usb_sample_rate(uint32_t sample_rate_hz);
 uint8_t dongle_bluetooth_active_audio_codec(void);

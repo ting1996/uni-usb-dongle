@@ -6,6 +6,7 @@
 #include "dongle/bluetooth.h"
 #include "dongle/dualsense_audio.h"
 #include "dongle/dualsense_haptics.h"
+#include "dongle/ldac_abr.h"
 #include "dongle/usb_profiles.h"
 #include "opus/opus.h"
 #include "FreeRTOS.h"
@@ -458,8 +459,9 @@ static void audio_task(void *unused)
     bool enc_ctrl_active = false;
     dongle_audio_pacer_t pacer;
     dongle_audio_pacer_reset(&pacer);
-    uint64_t last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0, last_err_log_us = 0;
-    uint64_t quality_up_interval_us = 15000000ULL;
+    dongle_ldac_abr_t ldac_abr;
+    dongle_ldac_abr_init(&ldac_abr, 0ULL, false);
+    uint64_t last_ovf_log_us = 0, last_err_log_us = 0;
     uint32_t last_ovf_logged = 0U;
     uint64_t usb_frac = 0ULL;
     for (;;) {
@@ -532,8 +534,7 @@ static void audio_task(void *unused)
                                          ctrl_active) == 0) {
                 enc_open = true;
                 enc_ctrl_active = ctrl_active;
-                quality_up_interval_us = 15000000ULL;
-                last_quality_up_us = bflb_mtimer_get_time_us();
+                dongle_ldac_abr_init(&ldac_abr, bflb_mtimer_get_time_us(), ctrl_active);
             } else {
                 enc_open = false;
                 ++errors;
@@ -546,6 +547,8 @@ static void audio_task(void *unused)
         const bool ctrl_active_now = (dongle_bluetooth_connected() & 0x03U) != 0U;
         if (ctrl_active_now != enc_ctrl_active) {
             dongle_a2dp_encoder_set_controller_active(ctrl_active_now);
+            (void)dongle_ldac_abr_set_controller_active(&ldac_abr, ctrl_active_now,
+                                                        bflb_mtimer_get_time_us());
             enc_ctrl_active = ctrl_active_now;
         }
         const uint32_t bt_rate = bt_sample_rate_hz;
@@ -604,10 +607,13 @@ static void audio_task(void *unused)
             }
             if (tx_stepdown_pending) {
                 tx_stepdown_pending = false;
-                last_congestion_us = now;
-                last_quality_up_us = now;
-                dongle_a2dp_encoder_on_tx_congestion();
-                dongle_a2dp_encoder_on_tx_congestion();
+                if (bt_codec == DONGLE_AUDIO_CODEC_LDAC) {
+                    if (dongle_ldac_abr_force_stepdown(&ldac_abr, 2U, now)) {
+                        dongle_a2dp_encoder_set_ldac_eqmid(dongle_ldac_abr_eqmid(&ldac_abr));
+                    }
+                } else {
+                    dongle_a2dp_encoder_on_tx_congestion();
+                }
             }
             size_t pdu_len = 0U;
             const int enc_rc = dongle_a2dp_encoder_encode(src_pcm, bt_frames, media_pdu,
@@ -635,31 +641,17 @@ static void audio_task(void *unused)
                     }
                 }
                 const uint32_t snd_dt = (uint32_t)(bflb_mtimer_get_time_us() - t_snd0);
-                if (pdu_len > 0U &&
-                    (pacer_congestion || retries >= 1U || snd_dt >= 6000U) &&
-                    now - last_congestion_us >= 200000ULL) {
-                    last_congestion_us = now;
-                    last_quality_up_us = now;
-                    if (quality_up_interval_us < 60000000ULL) {
-                        quality_up_interval_us *= 2ULL;
-                        if (quality_up_interval_us > 60000000ULL) {
-                            quality_up_interval_us = 60000000ULL;
-                        }
-                    }
-                    dongle_a2dp_encoder_on_tx_congestion();
-                } else if (!ctrl_active_now && pdu_len > 0U &&
-                           !pacer_congestion &&
-                           snd_rc >= 0 && retries == 0U && snd_dt < 4000U &&
-                           now - last_congestion_us >= quality_up_interval_us &&
-                           now - last_quality_up_us >= quality_up_interval_us) {
-                    last_quality_up_us = now;
-                    dongle_a2dp_encoder_on_tx_healthy();
-                    if (now - last_congestion_us >= 60000000ULL &&
-                        quality_up_interval_us > 15000000ULL) {
-                        quality_up_interval_us /= 2ULL;
-                        if (quality_up_interval_us < 15000000ULL) {
-                            quality_up_interval_us = 15000000ULL;
-                        }
+                if (pdu_len > 0U && bt_codec == DONGLE_AUDIO_CODEC_LDAC) {
+                    const uint8_t tx_qdepth = dongle_bluetooth_a2dp_tx_queue_depth();
+                    const uint8_t prev_eqmid = dongle_ldac_abr_eqmid(&ldac_abr);
+                    if (dongle_ldac_abr_on_packet(&ldac_abr, now, tx_qdepth, retries,
+                                                  snd_dt, pacer_congestion, snd_rc >= 0)) {
+                        const uint8_t next_eqmid = dongle_ldac_abr_eqmid(&ldac_abr);
+                        dongle_a2dp_encoder_set_ldac_eqmid(next_eqmid);
+                        printf("[AUDIO] ldac abr eqmid=%u->%u ceil=%u probe=%u txq=%u ret=%u\r\n",
+                               (unsigned)prev_eqmid, (unsigned)next_eqmid,
+                               (unsigned)dongle_ldac_tier_to_eqmid((dongle_ldac_tier_t)ldac_abr.ceiling_tier),
+                               ldac_abr.probing ? 1U : 0U, (unsigned)tx_qdepth, retries);
                     }
                 }
                 if (pdu_len > 0U && snd_rc < 0) {

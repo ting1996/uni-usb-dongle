@@ -271,6 +271,52 @@ def scan_uart_anomalies(uart_text: str) -> list[str]:
     return hits
 
 
+UART_LDAC_ABR_RE = re.compile(
+    r"\[AUDIO\] ldac abr eqmid=(\d+)->(\d+) ceil=(\d+) probe=(\d+) txq=(\d+) ret=(\d+)"
+)
+
+
+def parse_uart_ldac_abr_events(uart_text: str) -> list[dict[str, int]]:
+    """Extract [AUDIO] ldac abr transition events from captured UART logs."""
+    events: list[dict[str, int]] = []
+    for line in uart_text.splitlines():
+        m = UART_LDAC_ABR_RE.search(line)
+        if m:
+            events.append(
+                {
+                    "prev": int(m.group(1)),
+                    "next": int(m.group(2)),
+                    "ceil": int(m.group(3)),
+                    "probe": int(m.group(4)),
+                    "txq": int(m.group(5)),
+                    "ret": int(m.group(6)),
+                }
+            )
+    return events
+
+
+def evaluate_ldac_abr_stability(
+    events: list[dict[str, int]],
+    duration_s: float,
+    max_transitions_per_min: float = 12.0,
+) -> list[str]:
+    """Check LDAC ABR transitions for illegal HQ/Q2 latches or thrashing."""
+    failures: list[str] = []
+    for ev in events:
+        if ev["next"] == 0:
+            failures.append(f"LDAC ABR entered illegal HQ (0): {ev}")
+        if ev["ceil"] in (5, 6):
+            failures.append(f"LDAC ABR latched illegal ceiling below MQ (ceil={ev['ceil']}): {ev}")
+    if duration_s >= 10.0 and len(events) > 6:
+        rate_per_min = (len(events) * 60.0) / duration_s
+        if rate_per_min > max_transitions_per_min:
+            failures.append(
+                f"LDAC ABR thrashing: {len(events)} transitions in {duration_s:.1f}s "
+                f"({rate_per_min:.1f}/min > {max_transitions_per_min:.1f}/min)"
+            )
+    return failures
+
+
 def parse_uart_heap_stats(uart_text: str) -> list[dict[str, int]]:
     """Extract [STATS] heap free/min_ever/up_s samples from captured UART logs."""
     samples: list[dict[str, int]] = []
@@ -2343,17 +2389,23 @@ class HardwareTestRunner:
                     except Exception as cleanup_exc:
                         print(f"[STRESS] Warning: cleanup after {name} failed: {cleanup_exc}", flush=True)
 
+                elapsed = round(time.monotonic() - t0, 2)
                 if self.uart is not None:
                     uart_chunk = self.uart.read_since(uart_marker)
                     anomalies = scan_uart_anomalies(uart_chunk)
                     if anomalies:
                         failures.append(f"UART fatal log(s): {anomalies[:3]}")
                         metrics["uart_anomalies"] = anomalies
+                    abr_events = parse_uart_ldac_abr_events(uart_chunk)
+                    if abr_events:
+                        metrics["ldac_abr_events"] = abr_events
+                        abr_failures = evaluate_ldac_abr_stability(abr_events, elapsed)
+                        if abr_failures:
+                            failures.extend(abr_failures)
                     heap_samples = parse_uart_heap_stats(uart_chunk)
                     if heap_samples and "heap_samples" not in metrics:
                         metrics["heap_samples"] = heap_samples
 
-                elapsed = round(time.monotonic() - t0, 2)
                 passed = len(failures) == 0
                 res = ScenarioResult(name=name, category=category, passed=passed, duration_s=elapsed, failures=failures, metrics=metrics)
                 results.append(res)

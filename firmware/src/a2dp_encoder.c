@@ -1,5 +1,6 @@
 #include "dongle/a2dp_encoder.h"
 #include "dongle/a2dp_packetizer.h"
+#include "dongle/ldac_abr.h"
 
 #include "FreeRTOS.h"
 #include "sbc_encoder.h"
@@ -213,12 +214,11 @@ void dongle_a2dp_encoder_set_controller_active(bool controller_active)
     enc_state->controller_active = controller_active;
     switch (enc_state->codec) {
         case DONGLE_AUDIO_CODEC_LDAC:
-            if (enc_state->u.ldac.handle != NULL) {
-                /* Never exceed MQ (303/330 kbps) when controller state changes. */
-                if (enc_state->u.ldac.eqmid != LDACBT_EQMID_MQ &&
-                    enc_state->u.ldac.eqmid < 5) {
-                    enc_state->u.ldac.eqmid = LDACBT_EQMID_MQ;
-                    (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_MQ);
+            if (enc_state->u.ldac.handle != NULL && controller_active) {
+                const dongle_ldac_tier_t cur_tier =
+                    dongle_ldac_eqmid_to_tier((uint8_t)enc_state->u.ldac.eqmid);
+                if (cur_tier > DONGLE_LDAC_TIER_MQ) {
+                    dongle_a2dp_encoder_set_ldac_eqmid(LDACBT_EQMID_MQ);
                 }
             }
             break;
@@ -263,28 +263,83 @@ void dongle_a2dp_encoder_on_tx_congestion(void)
     }
 }
 
+void dongle_a2dp_encoder_set_ldac_eqmid(uint8_t eqmid)
+{
+    if (enc_state == NULL ||
+        enc_state->codec != DONGLE_AUDIO_CODEC_LDAC ||
+        enc_state->u.ldac.handle == NULL) {
+        return;
+    }
+    dongle_ldac_tier_t target_tier = dongle_ldac_eqmid_to_tier(eqmid);
+    if (enc_state->controller_active && target_tier > DONGLE_LDAC_TIER_MQ) {
+        target_tier = DONGLE_LDAC_TIER_MQ;
+    }
+    if (target_tier > DONGLE_LDAC_TIER_SQ) {
+        target_tier = DONGLE_LDAC_TIER_SQ;
+    }
+    const uint8_t target_eqmid = dongle_ldac_tier_to_eqmid(target_tier);
+    int cur = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+    if (cur < 0) {
+        return;
+    }
+    if ((uint8_t)cur == target_eqmid) {
+        enc_state->u.ldac.eqmid = cur;
+        return;
+    }
+    for (unsigned s = 0U; s < (unsigned)DONGLE_LDAC_TIER_COUNT; ++s) {
+        const dongle_ldac_tier_t cur_tier = dongle_ldac_eqmid_to_tier((uint8_t)cur);
+        if (cur_tier == target_tier) {
+            break;
+        }
+        const int prio = (target_tier > cur_tier)
+            ? LDACBT_EQMID_INC_QUALITY
+            : LDACBT_EQMID_INC_CONNECTION;
+        if (ldacBT_alter_eqmid_priority(enc_state->u.ldac.handle, prio) != 0) {
+            break;
+        }
+        const int next = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+        if (next < 0 || next == cur) {
+            break;
+        }
+        cur = next;
+        if ((uint8_t)cur == target_eqmid) {
+            break;
+        }
+    }
+    enc_state->u.ldac.eqmid = cur;
+}
+
 void dongle_a2dp_encoder_on_tx_healthy(void)
 {
-    if (enc_state == NULL || enc_state->controller_active) {
+    if (enc_state == NULL) {
         return;
     }
     if (enc_state->codec == DONGLE_AUDIO_CODEC_LDAC &&
         enc_state->u.ldac.handle != NULL) {
-        if (enc_state->u.ldac.eqmid == LDACBT_EQMID_MQ) {
+        const dongle_ldac_tier_t max_tier = enc_state->controller_active
+            ? DONGLE_LDAC_TIER_MQ
+            : DONGLE_LDAC_TIER_SQ;
+        const int cur = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+        if (cur < 0) {
             return;
         }
-        if (enc_state->u.ldac.eqmid < 5) {
-            enc_state->u.ldac.eqmid = LDACBT_EQMID_MQ;
-            (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_MQ);
+        const dongle_ldac_tier_t cur_tier = dongle_ldac_eqmid_to_tier((uint8_t)cur);
+        if (cur_tier >= max_tier) {
+            if ((uint8_t)cur != dongle_ldac_tier_to_eqmid(max_tier)) {
+                dongle_a2dp_encoder_set_ldac_eqmid(dongle_ldac_tier_to_eqmid(max_tier));
+            }
             return;
         }
         (void)ldacBT_alter_eqmid_priority(enc_state->u.ldac.handle, LDACBT_EQMID_INC_QUALITY);
-        const int cur = ldacBT_get_eqmid(enc_state->u.ldac.handle);
-        if (cur >= 0 && cur != LDACBT_EQMID_MQ && cur < 5) {
-            enc_state->u.ldac.eqmid = LDACBT_EQMID_MQ;
-            (void)ldacBT_set_eqmid(enc_state->u.ldac.handle, LDACBT_EQMID_MQ);
-        } else if (cur >= 0) {
-            enc_state->u.ldac.eqmid = cur;
+        const int next = ldacBT_get_eqmid(enc_state->u.ldac.handle);
+        if (next >= 0) {
+            if (next == LDACBT_EQMID_HQ ||
+                (enc_state->controller_active &&
+                 dongle_ldac_eqmid_to_tier((uint8_t)next) > DONGLE_LDAC_TIER_MQ)) {
+                dongle_a2dp_encoder_set_ldac_eqmid(dongle_ldac_tier_to_eqmid(max_tier));
+            } else {
+                enc_state->u.ldac.eqmid = next;
+            }
         }
     }
 }

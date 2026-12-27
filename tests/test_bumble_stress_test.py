@@ -185,6 +185,40 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         self.assertTrue(args_override.remove_audio_first)
         self.assertEqual(args_override.soak_poll_rate, "500hz")
 
+    def test_parse_and_evaluate_ldac_abr_uart_stability(self):
+        clean_log = (
+            "[AUDIO] ldac abr eqmid=2->4 ceil=1 probe=1 txq=0 ret=0\n"
+            "[AUDIO] ldac abr eqmid=4->3 ceil=1 probe=1 txq=0 ret=0\n"
+            "[AUDIO] ldac abr eqmid=3->1 ceil=1 probe=1 txq=0 ret=0\n"
+        )
+        events = bst.parse_uart_ldac_abr_events(clean_log)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(bst.evaluate_ldac_abr_stability(events, 20.0), [])
+
+        constrained_log = (
+            "[AUDIO] ldac abr eqmid=2->4 ceil=1 probe=1 txq=0 ret=0\n"
+            "[AUDIO] ldac abr eqmid=4->2 ceil=2 probe=0 txq=3 ret=0\n"
+            "[AUDIO] ldac abr eqmid=2->5 ceil=2 probe=0 txq=4 ret=0\n"
+        )
+        self.assertEqual(
+            bst.evaluate_ldac_abr_stability(bst.parse_uart_ldac_abr_events(constrained_log), 20.0),
+            [],
+        )
+
+        bad_ceil = "[AUDIO] ldac abr eqmid=2->5 ceil=5 probe=0 txq=4 ret=0\n"
+        ceil_errs = bst.evaluate_ldac_abr_stability(bst.parse_uart_ldac_abr_events(bad_ceil), 20.0)
+        self.assertTrue(any("ceiling below MQ" in e for e in ceil_errs))
+
+        bad_hq = "[AUDIO] ldac abr eqmid=1->0 ceil=1 probe=1 txq=0 ret=0\n"
+        hq_errs = bst.evaluate_ldac_abr_stability(bst.parse_uart_ldac_abr_events(bad_hq), 20.0)
+        self.assertTrue(any("illegal HQ" in e for e in hq_errs))
+
+        thrash_log = "\n".join(
+            f"[AUDIO] ldac abr eqmid=2->4 ceil=2 probe=1 txq=0 ret=0" for _ in range(10)
+        )
+        thrash_errs = bst.evaluate_ldac_abr_stability(bst.parse_uart_ldac_abr_events(thrash_log), 20.0)
+        self.assertTrue(any("thrashing" in e for e in thrash_errs))
+
     def test_bumble_process_fails_fast_on_early_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = bst.BumbleProcess(

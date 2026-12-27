@@ -94,6 +94,7 @@ set(APP_SOURCES
     ../src/core/gamepad_router.c
     ../src/core/hfp_ag.c
     ../src/core/hid_transport.c
+    ../src/core/ldac_abr.c
     ../src/core/output_profile.c
     ../src/core/prefs_codec.c
     ../src/core/settings_codec.c

@@ -33,6 +33,7 @@ add_library(dongle_core
     src/core/gamepad_router.c
     src/core/hfp_ag.c
     src/core/hid_transport.c
+    src/core/ldac_abr.c
     src/core/output_profile.c
     src/core/prefs_codec.c
     src/core/settings_codec.c
@@ -267,6 +268,15 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME bt_peer_policy COMMAND bt_peer_policy_test)
 
+    add_executable(ldac_abr_test tests/ldac_abr_test.c)
+    target_link_libraries(ldac_abr_test PRIVATE dongle_core)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(ldac_abr_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    elseif(MSVC)
+        target_compile_options(ldac_abr_test PRIVATE /W4)
+    endif()
+    add_test(NAME ldac_abr COMMAND ldac_abr_test)
+
     add_executable(a2dp_encoder_pipeline_test
         tests/a2dp_encoder_pipeline_test.c
         firmware/src/a2dp_encoder.c
@@ -298,7 +308,8 @@ if(BUILD_TESTING)
         usb_gamepad_backend_test usb_profiles_test output_profile_test audio_stream_test
         audio_pacer_test device_catalog_test gamepad_router_test usb_ota_protocol_test
         settings_codec_test device_blocklist_test prefs_codec_test a2dp_packetizer_test
-        a2dp_source_test hfp_ag_test bt_peer_policy_test a2dp_encoder_pipeline_test)
+        a2dp_source_test hfp_ag_test bt_peer_policy_test ldac_abr_test
+        a2dp_encoder_pipeline_test)
         dongle_apply_sanitizers(${san_target})
     endforeach()
 endif()
