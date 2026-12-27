@@ -67,11 +67,13 @@ def resolve_profile_settings(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve effective device identity and protocol toggles for the selected profile."""
     profile = getattr(args, "profile", "theatre-u")
     explicit_name = getattr(args, "name", "")
+    req_mtu = int(getattr(args, "media_mtu", 0) or 0)
     if profile == "theatre-u":
         return {
             "profile": "theatre-u",
             "name": explicit_name if explicit_name else "BRAVIA Theatre U",
             "class_of_device": 0x240414,  # Wearable/Loudspeaker Audio + Rendering
+            "media_mtu": req_mtu if req_mtu > 0 else 895,
             "enable_avrcp": not bool(getattr(args, "no_avrcp", False)),
             "enable_hfp": not bool(getattr(args, "no_hfp", False)),
             "send_delay_report": not bool(getattr(args, "no_delay_report", False)),
@@ -80,6 +82,7 @@ def resolve_profile_settings(args: argparse.Namespace) -> dict[str, Any]:
         "profile": "generic",
         "name": explicit_name if explicit_name else "Bumble AX210 Headphone",
         "class_of_device": 0x240418,  # Headphones Audio + Rendering
+        "media_mtu": req_mtu,
         "enable_avrcp": bool(getattr(args, "enable_avrcp", False)),
         "enable_hfp": bool(getattr(args, "enable_hfp", False)),
         "send_delay_report": bool(getattr(args, "send_delay_report", False)),
@@ -114,31 +117,175 @@ def build_codec_capabilities(name: str, ldac_rate: str = "all") -> avdtp.MediaCo
     raise ValueError(f"Unsupported codec: {name!r} (expected ldac, aac, or sbc)")
 
 
-def classify_configured_codec(caps_list: list[avdtp.ServiceCapabilities]) -> str:
+def classify_configured_stream(caps_list: list[avdtp.ServiceCapabilities]) -> tuple[str, int]:
+    """Return (codec_name, sample_rate_hz) parsed from configured AVDTP capabilities."""
     for cap in caps_list:
         if isinstance(cap, avdtp.MediaCodecCapabilities):
             ct = cap.media_codec_type
+            raw = bytes(cap.media_codec_information)
             if ct == a2dp.A2DP_SBC_CODEC_TYPE:
-                return "sbc"
+                sr = 48000 if (len(raw) >= 1 and (raw[0] & 0x10)) else 44100
+                return "sbc", sr
             if ct == a2dp.A2DP_MPEG_2_4_AAC_CODEC_TYPE:
-                return "aac"
+                sr = 48000 if (len(raw) >= 3 and (raw[2] & 0x80)) else 44100
+                return "aac", sr
             if ct == a2dp.A2DP_NON_A2DP_CODEC_TYPE:
-                raw = bytes(cap.media_codec_information)
                 if len(raw) >= 6 and raw[0:4] == b"\x2D\x01\x00\x00" and raw[4:6] == b"\xAA\x00":
-                    return "ldac"
-                return f"vendor({raw[:6].hex()})"
-            return f"codec(0x{int(ct):02x})"
-    return "unknown"
+                    sr = 44100
+                    if len(raw) >= 7:
+                        if raw[6] & 0x04:
+                            sr = 96000
+                        elif raw[6] & 0x10:
+                            sr = 48000
+                        elif raw[6] & 0x20:
+                            sr = 44100
+                    return "ldac", sr
+                return f"vendor({raw[:6].hex()})", 44100
+            return f"codec(0x{int(ct):02x})", 44100
+    return "unknown", 44100
+
+
+def classify_configured_codec(caps_list: list[avdtp.ServiceCapabilities]) -> str:
+    codec, _ = classify_configured_stream(caps_list)
+    return codec
+
+
+@dataclass
+class SinkJitterBufferModel:
+    """Real-time playout jitter-buffer model approximating a Bluetooth sink (e.g. Theatre U)."""
+
+    capacity_ms: float = 180.0
+    target_ms: float = 90.0
+    clock_drift_ppm: float = 0.0
+    pause_gap_ms: float = 350.0
+    primed: bool = False
+    level_ms: float = 0.0
+    min_level_ms: float = 0.0
+    max_level_ms: float = 0.0
+    samples: int = 0
+    level_sum_ms: float = 0.0
+    underruns: int = 0
+    underrun_ms: float = 0.0
+    overruns: int = 0
+    overrun_ms: float = 0.0
+    stream_pauses: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def reset(self) -> None:
+        self.primed = False
+        self.level_ms = 0.0
+        self.min_level_ms = 0.0
+        self.max_level_ms = 0.0
+        self.samples = 0
+        self.level_sum_ms = 0.0
+        self.underruns = 0
+        self.underrun_ms = 0.0
+        self.overruns = 0
+        self.overrun_ms = 0.0
+        self.stream_pauses = 0
+        self.events.clear()
+
+    def on_pause(self) -> None:
+        self.primed = False
+        self.level_ms = 0.0
+
+    def on_packet(self, dt_ms: float | None, pkt_dur_ms: float, t_s: float, seq: int) -> None:
+        if pkt_dur_ms <= 0.0:
+            return
+        if dt_ms is not None and dt_ms >= self.pause_gap_ms:
+            self.stream_pauses += 1
+            self.on_pause()
+
+        if not self.primed:
+            self.level_ms += pkt_dur_ms
+            if self.level_ms >= self.target_ms:
+                self.primed = True
+                if self.samples == 0:
+                    self.min_level_ms = self.level_ms
+                    self.max_level_ms = self.level_ms
+                else:
+                    self.min_level_ms = min(self.min_level_ms, self.level_ms)
+                    self.max_level_ms = max(self.max_level_ms, self.level_ms)
+                self.level_sum_ms += self.level_ms
+                self.samples += 1
+            return
+
+        drain_ms = (dt_ms or 0.0) * (1.0 + self.clock_drift_ppm * 1e-6)
+        self.level_ms -= drain_ms
+        if self.level_ms < 0.0:
+            deficit = -self.level_ms
+            self.underruns += 1
+            self.underrun_ms += deficit
+            if len(self.events) < 50:
+                self.events.append(
+                    {
+                        "kind": "underrun",
+                        "t_s": round(t_s, 3),
+                        "seq": seq,
+                        "deficit_ms": round(deficit, 2),
+                        "dt_ms": round(dt_ms or 0.0, 2),
+                    }
+                )
+            self.level_ms = 0.0
+            self.primed = False
+            self.level_ms += pkt_dur_ms
+            if self.level_ms >= self.target_ms:
+                self.primed = True
+            return
+
+        self.level_ms += pkt_dur_ms
+        if self.level_ms > self.capacity_ms:
+            excess = self.level_ms - self.capacity_ms
+            self.overruns += 1
+            self.overrun_ms += excess
+            if len(self.events) < 50:
+                self.events.append(
+                    {
+                        "kind": "overrun",
+                        "t_s": round(t_s, 3),
+                        "seq": seq,
+                        "excess_ms": round(excess, 2),
+                        "level_ms": round(self.level_ms, 2),
+                    }
+                )
+            self.level_ms = self.capacity_ms
+
+        if self.samples == 0:
+            self.min_level_ms = self.level_ms
+            self.max_level_ms = self.level_ms
+        else:
+            self.min_level_ms = min(self.min_level_ms, self.level_ms)
+            self.max_level_ms = max(self.max_level_ms, self.level_ms)
+        self.level_sum_ms += self.level_ms
+        self.samples += 1
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "capacity_ms": round(self.capacity_ms, 1),
+            "target_ms": round(self.target_ms, 1),
+            "clock_drift_ppm": round(self.clock_drift_ppm, 1),
+            "min_ms": round(self.min_level_ms, 2),
+            "avg_ms": round(self.level_sum_ms / self.samples, 2) if self.samples else 0.0,
+            "max_ms": round(self.max_level_ms, 2),
+            "underruns": self.underruns,
+            "underrun_ms": round(self.underrun_ms, 2),
+            "overruns": self.overruns,
+            "overrun_ms": round(self.overrun_ms, 2),
+            "stream_pauses": self.stream_pauses,
+            "events": self.events,
+        }
 
 
 @dataclass
 class StreamTelemetry:
     codec: str = "unknown"
+    sample_rate_hz: int = 44100
     start_time: float | None = None
     last_pkt_time: float | None = None
     last_report_time: float | None = None
     packets: int = 0
     total_bytes: int = 0
+    total_audio_samples: int = 0
     window_packets: int = 0
     window_bytes: int = 0
     prev_seq: int | None = None
@@ -151,14 +298,17 @@ class StreamTelemetry:
     dt_samples_ms: list[float] = field(default_factory=list)
     window_dt_ms: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
     stutter_events: list[dict[str, Any]] = field(default_factory=list)
+    jitter: SinkJitterBufferModel = field(default_factory=SinkJitterBufferModel)
 
-    def reset_for_codec(self, codec: str) -> None:
+    def reset_for_codec(self, codec: str, sample_rate_hz: int = 44100) -> None:
         self.codec = codec
+        self.sample_rate_hz = sample_rate_hz if sample_rate_hz > 0 else 44100
         self.start_time = None
         self.last_pkt_time = None
         self.last_report_time = None
         self.packets = 0
         self.total_bytes = 0
+        self.total_audio_samples = 0
         self.window_packets = 0
         self.window_bytes = 0
         self.prev_seq = None
@@ -171,6 +321,10 @@ class StreamTelemetry:
         self.dt_samples_ms.clear()
         self.window_dt_ms.clear()
         self.stutter_events.clear()
+        self.jitter.reset()
+
+    def on_stream_pause(self) -> None:
+        self.jitter.on_pause()
 
     def _validate_payload(self, payload: bytes) -> None:
         if not payload:
@@ -227,11 +381,17 @@ class StreamTelemetry:
                 self.seq_gaps += diff - 1
         self.prev_seq = seq
 
+        pkt_samples = 1024 if self.codec == "aac" else 512
         if self.prev_ts is not None:
             ts_delta = (ts - self.prev_ts) & 0xFFFFFFFF
             if ts_delta == 0 or ts_delta > 48000:
                 self.ts_anomalies += 1
+            else:
+                pkt_samples = ts_delta
         self.prev_ts = ts
+        self.total_audio_samples += pkt_samples
+        pkt_dur_ms = (pkt_samples * 1000.0) / max(self.sample_rate_hz, 1)
+        self.jitter.on_packet(dt_ms, pkt_dur_ms, now - self.start_time, seq)
 
         self._validate_payload(payload)
 
@@ -249,11 +409,12 @@ class StreamTelemetry:
             dt_max = max(dts) if dts else 0.0
             pkt_bytes_avg = (self.window_bytes / self.window_packets) if self.window_packets else 0.0
             print(
-                f"[STATS] codec={self.codec} pkts={self.packets} kbps={kbps:.1f} "
+                f"[STATS] codec={self.codec} sr={self.sample_rate_hz} pkts={self.packets} kbps={kbps:.1f} "
                 f"pkt_bytes={pkt_bytes_avg:.0f} "
                 f"dt_avg={dt_avg:.2f}ms dt_p95={dt_p95:.2f}ms dt_max={dt_max:.2f}ms "
                 f"seq_gaps={self.seq_gaps} ooo={self.out_of_order} "
-                f"stutters={self.stutters} codec_err={self.codec_errors}",
+                f"stutters={self.stutters} codec_err={self.codec_errors} "
+                f"jb={self.jitter.level_ms:.1f}ms jb_ovf={self.jitter.overruns} jb_udf={self.jitter.underruns}",
                 flush=True,
             )
             self.last_report_time = now
@@ -263,8 +424,16 @@ class StreamTelemetry:
     def summary(self) -> dict[str, Any]:
         elapsed = (self.last_pkt_time - self.start_time) if (self.start_time and self.last_pkt_time) else 0.0
         dts = sorted(self.dt_samples_ms)
+        expected_samples = elapsed * self.sample_rate_hz if elapsed > 0 else 0.0
+        rtp_drift_ppm = (
+            ((self.total_audio_samples - expected_samples) / expected_samples) * 1e6
+            if expected_samples > 0
+            else 0.0
+        )
+        jb_sum = self.jitter.summary()
         return {
             "codec": self.codec,
+            "sample_rate_hz": self.sample_rate_hz,
             "elapsed_s": round(elapsed, 3),
             "packets": self.packets,
             "total_payload_bytes": self.total_bytes,
@@ -283,6 +452,12 @@ class StreamTelemetry:
             "ts_anomalies": self.ts_anomalies,
             "stutters": self.stutters,
             "codec_errors": self.codec_errors,
+            "rtp_drift_ppm": round(rtp_drift_ppm, 1),
+            "sink_underruns": jb_sum["underruns"],
+            "sink_underrun_ms": jb_sum["underrun_ms"],
+            "sink_overruns": jb_sum["overruns"],
+            "sink_overrun_ms": jb_sum["overrun_ms"],
+            "jitter_buf_ms": jb_sum,
             "stutter_events": self.stutter_events,
         }
 
@@ -297,7 +472,13 @@ async def run_sink(args: argparse.Namespace) -> int:
     codec_names = [c.strip().lower() for c in args.codecs.split(",") if c.strip()]
     codec_caps = [build_codec_capabilities(c, ldac_rate=args.ldac_rate) for c in codec_names]
 
-    telemetry = StreamTelemetry()
+    telemetry = StreamTelemetry(
+        jitter=SinkJitterBufferModel(
+            capacity_ms=args.jitter_buf_ms,
+            target_ms=args.jitter_target_ms,
+            clock_drift_ppm=args.clock_drift_ppm,
+        )
+    )
     sessions: list[dict[str, Any]] = []
     stop_event = asyncio.Event()
     sink_events: dict[str, int] = {
@@ -308,7 +489,8 @@ async def run_sink(args: argparse.Namespace) -> int:
         "abrupt_disconnects": 0,
         "rx_jitter_events": 0,
     }
-    negotiated_mtu: dict[str, int] = {"requested": args.media_mtu, "actual": 0}
+    effective_media_mtu = int(settings["media_mtu"])
+    negotiated_mtu: dict[str, int] = {"requested": effective_media_mtu, "actual": 0}
     avrcp_state: dict[str, Any] = {
         "enabled": settings["enable_avrcp"],
         "connected": False,
@@ -457,10 +639,10 @@ async def run_sink(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-        if args.media_mtu > 0:
+        if effective_media_mtu > 0:
             listener = avdtp.Listener(registrar=None, version=(1, 3))
             l2cap_server = device.create_l2cap_server(
-                spec=l2cap.ClassicChannelSpec(psm=avdtp.AVDTP_PSM, mtu=args.media_mtu)
+                spec=l2cap.ClassicChannelSpec(psm=avdtp.AVDTP_PSM, mtu=effective_media_mtu)
             )
             l2cap_server.on(l2cap_server.EVENT_CONNECTION, listener.on_l2cap_connection)
         else:
@@ -555,12 +737,24 @@ async def run_sink(args: argparse.Namespace) -> int:
                         except Exception:
                             pass
 
+                    async def _periodic_delay_report_loop(every_s: float) -> None:
+                        try:
+                            delay_val = 1500
+                            while not stop_event.is_set() and active_conn is not None:
+                                await asyncio.sleep(every_s)
+                                if stop_event.is_set() or active_conn is None:
+                                    break
+                                delay_val = 1650 if delay_val == 1500 else 1500
+                                await _send_delay_report(delay_val)
+                        except Exception:
+                            pass
+
                     def on_config() -> None:
-                        codec_name = classify_configured_codec(list(local_sink.configuration))
+                        codec_name, sample_rate_hz = classify_configured_stream(list(local_sink.configuration))
                         if telemetry.packets > 0:
                             sessions.append(telemetry.summary())
-                        telemetry.reset_for_codec(codec_name)
-                        print(f"[AVDTP] Configured SEID={local_sink.seid} codec={codec_name}", flush=True)
+                        telemetry.reset_for_codec(codec_name, sample_rate_hz=sample_rate_hz)
+                        print(f"[AVDTP] Configured SEID={local_sink.seid} codec={codec_name} sr={sample_rate_hz}", flush=True)
 
                     def on_rtp_open() -> None:
                         if local_sink.stream is not None and local_sink.stream.rtp_channel is not None:
@@ -578,6 +772,8 @@ async def run_sink(args: argparse.Namespace) -> int:
                             stream_started_once = True
                             if settings["send_delay_report"]:
                                 action_tasks.append(asyncio.create_task(_send_delay_report(1600)))
+                            if args.periodic_delay_report_every > 0:
+                                action_tasks.append(asyncio.create_task(_periodic_delay_report_loop(args.periodic_delay_report_every)))
                             if args.sink_suspend_resume > 0:
                                 action_tasks.append(asyncio.create_task(_sink_suspend_resume_loop(args.sink_suspend_resume)))
                             if args.sink_abort_after > 0:
@@ -598,6 +794,7 @@ async def run_sink(args: argparse.Namespace) -> int:
                         telemetry.on_rtp_packet(rtp_packet)
 
                     def on_suspend() -> None:
+                        telemetry.on_stream_pause()
                         print(f"[AVDTP] Stream SUSPEND SEID={local_sink.seid}", flush=True)
 
                     def on_close() -> None:
@@ -785,6 +982,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--abrupt-disconnect-after", type=float, default=0.0, help="Seconds after START to abruptly drop ACL link")
     parser.add_argument("--rx-jitter-ms", type=float, default=0.0, help="Periodic RX backpressure jitter in ms (0 = disabled)")
     parser.add_argument("--rx-jitter-every", type=float, default=3.0, help="Seconds between RX jitter injections (default: 3.0)")
+    parser.add_argument("--jitter-buf-ms", type=float, default=180.0, help="Sink playout jitter-buffer capacity in ms (default: 180)")
+    parser.add_argument("--jitter-target-ms", type=float, default=90.0, help="Sink playout jitter-buffer prime target in ms (default: 90)")
+    parser.add_argument("--clock-drift-ppm", type=float, default=0.0, help="Simulated sink crystal clock drift in ppm (default: 0)")
+    parser.add_argument("--periodic-delay-report-every", type=float, default=0.0, help="Send periodic AVDTP DelayReport every N seconds during stream (0 = disabled)")
     parser.add_argument("--duration", type=float, default=0.0, help="Seconds to capture after stream START (0 = wait forever)")
     parser.add_argument("--timeout", type=float, default=0.0, help="Overall timeout in seconds (0 = no timeout)")
     parser.add_argument("--report", default="", help="Optional path to write JSON summary report")

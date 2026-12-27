@@ -82,6 +82,7 @@ set_source_files_properties(${LDAC_SOURCES} PROPERTIES
 set(APP_SOURCES
     ../src/core/a2dp_packetizer.c
     ../src/core/a2dp_source.c
+    ../src/core/audio_pacer.c
     ../src/core/audio_stream.c
     ../src/core/device_blocklist.c
     ../src/core/device_catalog.c

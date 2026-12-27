@@ -110,6 +110,9 @@ EDGE_SCENARIOS = (
     "edge_ds_device_initiated_reconnect",
     "edge_theatre_u_device_initiated_reconnect",
     "edge_real_devices_coex_reconnect_race",
+    "edge_theatre_u_overrun_underrun_ldac_48k",
+    "edge_theatre_u_overrun_underrun_aac_mtu679",
+    "edge_theatre_u_ldac_96k_rf_burst",
 )
 STRESS_SCENARIOS = (
     "stress_coex_soak",
@@ -128,6 +131,8 @@ class ScenarioThresholds:
     max_audio_errors: int = 0
     max_seq_gaps: int = 0
     max_codec_errors: int = 0
+    max_sink_underruns: int = 0
+    max_sink_overruns: int = 0
     max_tx_err: int = 0
     min_usb_audio_ratio: float = 0.95
     min_bt_audio_ratio: float = 0.90
@@ -185,12 +190,18 @@ def evaluate_audio_metrics(
             total_seq_gaps = sum(int(s.get("seq_gaps", 0)) for s in sessions)
             total_codec_err = sum(int(s.get("codec_errors", 0)) for s in sessions)
             total_packets = sum(int(s.get("packets", 0)) for s in sessions)
+            total_sink_underruns = sum(int(s.get("sink_underruns", 0)) for s in sessions)
+            total_sink_overruns = sum(int(s.get("sink_overruns", 0)) for s in sessions)
             if total_packets == 0:
                 failures.append("AX210 received 0 RTP packets")
             if total_seq_gaps > thresholds.max_seq_gaps:
                 failures.append(f"AX210 seq_gaps={total_seq_gaps} > {thresholds.max_seq_gaps}")
             if total_codec_err > thresholds.max_codec_errors:
                 failures.append(f"AX210 codec_errors={total_codec_err} > {thresholds.max_codec_errors}")
+            if total_sink_underruns > thresholds.max_sink_underruns:
+                failures.append(f"AX210 sink_underruns={total_sink_underruns} > {thresholds.max_sink_underruns}")
+            if total_sink_overruns > thresholds.max_sink_overruns:
+                failures.append(f"AX210 sink_overruns={total_sink_overruns} > {thresholds.max_sink_overruns}")
     return failures
 
 
@@ -805,6 +816,10 @@ class HardwareTestRunner:
         enable_avrcp: bool | None = None,
         enable_hfp: bool | None = None,
         exit_on_disconnect: bool = False,
+        jitter_buf_ms: float = 180.0,
+        jitter_target_ms: float = 90.0,
+        clock_drift_ppm: float = 0.0,
+        periodic_delay_report_every: float = 0.0,
     ) -> BumbleProcess:
         report_path = self._report_file(f"ax210_{tag}")
         cmd = [
@@ -851,6 +866,14 @@ class HardwareTestRunner:
             cmd.append("--no-hfp")
         if exit_on_disconnect:
             cmd.append("--exit-on-disconnect")
+        if jitter_buf_ms != 180.0:
+            cmd.extend(["--jitter-buf-ms", str(jitter_buf_ms)])
+        if jitter_target_ms != 90.0:
+            cmd.extend(["--jitter-target-ms", str(jitter_target_ms)])
+        if clock_drift_ppm != 0.0:
+            cmd.extend(["--clock-drift-ppm", str(clock_drift_ppm)])
+        if periodic_delay_report_every > 0:
+            cmd.extend(["--periodic-delay-report-every", str(periodic_delay_report_every)])
         proc = BumbleProcess(cmd, report_path, f"AX210({codecs})")
         proc.start(ready_timeout=self.args.ready_timeout)
         return proc
@@ -1299,7 +1322,7 @@ class HardwareTestRunner:
                     deltas,
                     expected_total,
                     ax_report,
-                    ScenarioThresholds(min_usb_audio_ratio=0.90, min_bt_audio_ratio=0.80),
+                    ScenarioThresholds(min_usb_audio_ratio=0.90, min_bt_audio_ratio=0.80, max_sink_underruns=10),
                 )
             )
             return failures, {"deltas": deltas, "bursts": bursts, "ax210": ax_report}
@@ -1941,6 +1964,121 @@ class HardwareTestRunner:
         finally:
             ax_rec.stop()
             ub_rec.stop()
+
+    def scenario_edge_theatre_u_overrun_underrun_ldac_48k(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_theatre_u_overrun_underrun_ldac_48k (MTU=895, +150ppm drift, 50ms RF stall/4s, periodic DelayReport)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=250)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=24.0,
+            timeout=80.0,
+            tag="tu_ovf_ldac48",
+            profile="theatre-u",
+            media_mtu=895,
+            jitter_buf_ms=180.0,
+            jitter_target_ms=90.0,
+            clock_drift_ppm=150.0,
+            rx_jitter_ms=50.0,
+            rx_jitter_every=4.0,
+            periodic_delay_report_every=8.0,
+            exit_on_disconnect=True,
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U LDAC 48k AVDTP open",
+                procs=[ax210],
+            )
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(20.0, rate=48000)
+            expected_bytes = int(round(20.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_theatre_u_overrun_underrun_aac_mtu679(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_theatre_u_overrun_underrun_aac_mtu679 (AAC MTU=679, -150ppm drift, 15s music)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=252)
+        ax210 = self._start_ax210(
+            "aac,sbc",
+            "all",
+            duration=19.0,
+            timeout=70.0,
+            tag="tu_ovf_aac679",
+            profile="theatre-u",
+            media_mtu=679,
+            jitter_buf_ms=180.0,
+            jitter_target_ms=90.0,
+            clock_drift_ppm=-150.0,
+            exit_on_disconnect=True,
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U AAC MTU 679 AVDTP open",
+                procs=[ax210],
+            )
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(15.0, rate=48000)
+            expected_bytes = int(round(15.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
+
+    def scenario_edge_theatre_u_ldac_96k_rf_burst(self) -> tuple[list[str], dict[str, Any]]:
+        print("[EDGE] edge_theatre_u_ldac_96k_rf_burst (MTU=895, 96kHz music, 45ms RF stall/4.5s)...", flush=True)
+        set_live_codec(self.args.device, "auto", seq=254)
+        ax210 = self._start_ax210(
+            "ldac,aac,sbc",
+            "all",
+            duration=19.0,
+            timeout=70.0,
+            tag="tu_ldac96_burst",
+            profile="theatre-u",
+            media_mtu=895,
+            jitter_buf_ms=180.0,
+            jitter_target_ms=90.0,
+            rx_jitter_ms=45.0,
+            rx_jitter_every=4.5,
+            exit_on_disconnect=True,
+        )
+        failures: list[str] = []
+        try:
+            self._pair_audio_and_wait(ax210)
+            self._wait_with_proc_logs(
+                lambda s: int(s.get("audio_state", 0)) in (4, 5),
+                timeout=self.args.connect_timeout,
+                desc="Theatre U LDAC 96k AVDTP open",
+                procs=[ax210],
+            )
+            before = read_radio_state_retry(self.args.device)
+            _ = play_music_on_dongle(15.0, rate=96000)
+            expected_bytes = int(round(15.0 * 44100)) * 4
+            after = read_radio_state_retry(self.args.device)
+            deltas = compute_radio_deltas(before, after)
+            disconnect_targets(self.args.device, [ax210.bd_addr or ""])
+            ax_report = ax210.wait_and_read_report(timeout=20.0)
+            failures.extend(evaluate_audio_metrics(deltas, expected_bytes, ax_report, self.thresholds))
+            return failures, {"deltas": deltas, "expected_pcm_bytes": expected_bytes, "ax210": ax_report}
+        finally:
+            ax210.stop()
 
     def scenario_stress_rapid_reconnect_heap_leak(self) -> tuple[list[str], dict[str, Any]]:
         cycles = max(5, int(self.args.cycles))

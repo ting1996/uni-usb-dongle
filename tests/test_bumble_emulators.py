@@ -143,6 +143,7 @@ class BumbleA2dpSinkEmulatorTests(unittest.TestCase):
         self.assertEqual(settings["profile"], "theatre-u")
         self.assertEqual(settings["name"], "BRAVIA Theatre U")
         self.assertEqual(settings["class_of_device"], 0x240414)
+        self.assertEqual(settings["media_mtu"], 895)
         self.assertTrue(settings["enable_avrcp"])
         self.assertTrue(settings["enable_hfp"])
         self.assertTrue(settings["send_delay_report"])
@@ -160,16 +161,65 @@ class BumbleA2dpSinkEmulatorTests(unittest.TestCase):
         self.assertEqual(settings_gen["profile"], "generic")
         self.assertEqual(settings_gen["name"], "Bumble AX210 Headphone")
         self.assertEqual(settings_gen["class_of_device"], 0x240418)
+        self.assertEqual(settings_gen["media_mtu"], 0)
         self.assertFalse(settings_gen["enable_avrcp"])
         self.assertFalse(settings_gen["enable_hfp"])
         self.assertFalse(settings_gen["send_delay_report"])
 
     def test_parse_args_reconnect_flags(self):
         args = a2dp_sink.parse_args(
-            ["--profile", "theatre-u", "--reconnect-to", "AA:BB:CC:DD:EE:FF", "--initiate-avdtp"]
+            [
+                "--profile", "theatre-u",
+                "--reconnect-to", "AA:BB:CC:DD:EE:FF",
+                "--initiate-avdtp",
+                "--jitter-buf-ms", "160",
+                "--jitter-target-ms", "80",
+                "--clock-drift-ppm", "150",
+                "--periodic-delay-report-every", "8",
+            ]
         )
         self.assertEqual(args.reconnect_to, "AA:BB:CC:DD:EE:FF")
         self.assertTrue(args.initiate_avdtp)
+        self.assertEqual(args.jitter_buf_ms, 160.0)
+        self.assertEqual(args.jitter_target_ms, 80.0)
+        self.assertEqual(args.clock_drift_ppm, 150.0)
+        self.assertEqual(args.periodic_delay_report_every, 8.0)
+
+    def test_sink_jitter_buffer_model_nominal_underrun_overrun_pause(self):
+        # Nominal steady 20 ms packets -> 0 underruns, 0 overruns
+        jb = a2dp_sink.SinkJitterBufferModel(capacity_ms=180.0, target_ms=80.0)
+        t_s = 0.0
+        for seq in range(1, 50):
+            jb.on_packet(None if seq == 1 else 20.0, 20.0, t_s, seq)
+            t_s += 0.02
+        s = jb.summary()
+        self.assertEqual(s["underruns"], 0)
+        self.assertEqual(s["overruns"], 0)
+        self.assertEqual(s["stream_pauses"], 0)
+
+        # 120 ms stall after priming -> underrun detected
+        jb_udf = a2dp_sink.SinkJitterBufferModel(capacity_ms=180.0, target_ms=80.0)
+        for seq in range(1, 6):
+            jb_udf.on_packet(None if seq == 1 else 20.0, 20.0, seq * 0.02, seq)
+        jb_udf.on_packet(120.0, 20.0, 0.22, 6)
+        self.assertGreaterEqual(jb_udf.summary()["underruns"], 1)
+
+        # Back-to-back burst after priming -> overrun detected
+        jb_ovf = a2dp_sink.SinkJitterBufferModel(capacity_ms=180.0, target_ms=80.0)
+        for seq in range(1, 6):
+            jb_ovf.on_packet(None if seq == 1 else 20.0, 20.0, seq * 0.02, seq)
+        for seq in range(6, 15):
+            jb_ovf.on_packet(1.0, 20.0, 0.1 + seq * 0.001, seq)
+        self.assertGreaterEqual(jb_ovf.summary()["overruns"], 1)
+
+        # Long >=350 ms pause -> counted as stream_pause, not underrun
+        jb_pause = a2dp_sink.SinkJitterBufferModel(capacity_ms=180.0, target_ms=80.0, pause_gap_ms=350.0)
+        for seq in range(1, 6):
+            jb_pause.on_packet(None if seq == 1 else 20.0, 20.0, seq * 0.02, seq)
+        jb_pause.on_packet(500.0, 20.0, 0.6, 6)
+        p_sum = jb_pause.summary()
+        self.assertEqual(p_sum["underruns"], 0)
+        self.assertEqual(p_sum["stream_pauses"], 1)
 
 
 if __name__ == "__main__":

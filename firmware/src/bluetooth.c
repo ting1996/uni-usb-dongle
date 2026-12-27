@@ -2735,6 +2735,7 @@ void dongle_bluetooth_audio_metrics(uint8_t out[DONGLE_AUDIO_METRICS_PAYLOAD_SIZ
     out[12] = dongle_usb_audio_last_tx_error();
     out[13] = dongle_a2dp_encoder_ldac_eqmid();
 }
+#define DONGLE_A2DP_TX_QUEUE_CAP 4U
 int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
 {
     if (pdu == NULL || len == 0U) {
@@ -2753,6 +2754,21 @@ int dongle_bluetooth_send_a2dp_media(const uint8_t *pdu, size_t len)
             xSemaphoreGive(a2dp_media_lock);
         }
         return -ENOTCONN;
+    }
+    int q_err = 0;
+    vTaskSuspendAll();
+    if (conn->state != BT_CONN_CONNECTED || conn->tx_queue._queue.hdl == NULL) {
+        q_err = -ENOTCONN;
+    } else if (uxQueueMessagesWaiting((QueueHandle_t)conn->tx_queue._queue.hdl) >= DONGLE_A2DP_TX_QUEUE_CAP) {
+        q_err = -ENOBUFS;
+    }
+    (void)xTaskResumeAll();
+    if (q_err < 0) {
+        if (a2dp_media_lock != NULL) {
+            xSemaphoreGive(a2dp_media_lock);
+        }
+        bt_conn_unref(conn);
+        return q_err;
     }
     if (media_capture_armed && len <= sizeof(media_capture)) {
         taskENTER_CRITICAL();

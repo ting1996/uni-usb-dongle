@@ -53,12 +53,14 @@ class BumbleStressTestUnitTests(unittest.TestCase):
             "audio_errors": 2,
         }
         bad_ax = {
-            "sessions": [{"packets": 100, "seq_gaps": 3, "codec_errors": 1}],
+            "sessions": [{"packets": 100, "seq_gaps": 3, "codec_errors": 1, "sink_underruns": 2, "sink_overruns": 4}],
         }
         failures = bst.evaluate_audio_metrics(bad_deltas, 1411200, bad_ax)
-        self.assertEqual(len(failures), 7)
+        self.assertEqual(len(failures), 9)
         self.assertTrue(any("overflows=4" in f for f in failures))
         self.assertTrue(any("seq_gaps=3" in f for f in failures))
+        self.assertTrue(any("sink_underruns=2" in f for f in failures))
+        self.assertTrue(any("sink_overruns=4" in f for f in failures))
 
     def test_evaluate_controller_metrics(self):
         self.assertEqual(
@@ -141,6 +143,9 @@ class BumbleStressTestUnitTests(unittest.TestCase):
         self.assertIn("edge_ds_device_initiated_reconnect", bst.EDGE_SCENARIOS)
         self.assertIn("edge_theatre_u_device_initiated_reconnect", bst.EDGE_SCENARIOS)
         self.assertIn("edge_real_devices_coex_reconnect_race", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_theatre_u_overrun_underrun_ldac_48k", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_theatre_u_overrun_underrun_aac_mtu679", bst.EDGE_SCENARIOS)
+        self.assertIn("edge_theatre_u_ldac_96k_rf_burst", bst.EDGE_SCENARIOS)
         self.assertIn("stress_rapid_reconnect_heap_leak", bst.STRESS_SCENARIOS)
         self.assertIn("stress_overnight_soak", bst.STRESS_SCENARIOS)
 

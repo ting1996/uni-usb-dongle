@@ -1,24 +1,24 @@
-# Graph Report - uni-usb-dongle  (2026-12-25)
+# Graph Report - uni-usb-dongle  (2026-12-27)
 
 ## Corpus Check
-- 120 files · ~132,235 words
+- 123 files · ~134,870 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 16 file(s) not represented in the graph (top: (none) 8, .bin 3, .ota 3)
 
 ## Summary
-- 1645 nodes · 4217 edges · 81 communities (58 shown, 23 thin omitted)
-- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 548 edges (avg confidence: 0.85)
+- 1672 nodes · 4302 edges · 92 communities (64 shown, 28 thin omitted)
+- Extraction: 87% EXTRACTED · 13% INFERRED · 0% AMBIGUOUS · INFERRED: 558 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `665511b1`
+- Built from commit: `5092e58d`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
 - a2dp_source.c
 - protocol.mjs
-- FakeDevice
+- argparse
 - windows.ps1
 - bluetooth.c
 - usb_hid_transport.c
@@ -30,9 +30,10 @@
 - usb_gamepad.c
 - bumble_stress_test.py
 - with
-- bumble_stress_test.py
+- mic_pipeline.c
 - output_profile_test.c
 - with
+- usb_ota_task
 - usb_gamepad_backend_test.c
 - xTaskNotifyGive
 - string
@@ -45,13 +46,13 @@
 - steps
 - usb_ota_service.c
 - hfp_ag.c
-- deepseek_runner.py
+- main
 - dongle_usb_ota_service_start
 - usb_audio.c
 - bluetooth_storage.c
 - build_web_pages.mjs
 - publish-nightly
-- UsbAudioCheckTests
+- pathlib
 - a2dp_encoder.c
 - force
 - with
@@ -64,59 +65,69 @@
 - bumble_dualsense.py
 - make_handlers
 - refreshAll
+- vTaskNotifyGiveFromISR
 - dualsense.c
 - dongle_usb_ota_service_start
 - RepoConfigTests
 - uart_monitor.py
 - disconnected
 - publish-nightly
-- dongle_usb_audio_streaming
+- find_peer
 - dualsense_haptics.c
-- stdint
+- hfp_ag_sync_mic_state
+- usb_audio_check.py
+- BumbleDualSenseEmulatorTests
+- audio_stream.c
+- BumbleA2dpSinkEmulatorTests
 - radio_task
 - suspend_other_tasks_for_ota
 - wireEvents
+- deepseek_runner.py
 - BumbleStressTestUnitTests
-- pathlib
+- test_repo_config.py
+- Path
+- build_request_payload
+- UartCapture
+- _FakeHttpResponse
 
 ## God Nodes (most connected - your core abstractions)
 1. `usb_ota_task()` - 48 edges
-2. `HardwareTestRunner` - 37 edges
+2. `HardwareTestRunner` - 40 edges
 3. `radio_task()` - 36 edges
 4. `HidPort` - 35 edges
-5. `_request()` - 27 edges
-6. `disconnect_targets()` - 27 edges
-7. `compute_radio_deltas()` - 25 edges
-8. `read_radio_state_retry()` - 24 edges
-9. `evaluate_audio_metrics()` - 23 edges
-10. `play_tone_on_dongle()` - 21 edges
+5. `disconnect_targets()` - 30 edges
+6. `compute_radio_deltas()` - 28 edges
+7. `read_radio_state_retry()` - 27 edges
+8. `_request()` - 27 edges
+9. `evaluate_audio_metrics()` - 26 edges
+10. `set_live_codec()` - 24 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `a2dp_open_media_cb()` --calls--> `dongle_a2dp_source_media_connected()`  [INFERRED]
   firmware/src/bluetooth.c → src/core/a2dp_source.c
 - `a2dp_sig_recv()` --calls--> `dongle_a2dp_source_recv_signal()`  [INFERRED]
   firmware/src/bluetooth.c → src/core/a2dp_source.c
-- `dongle_bluetooth_start()` --calls--> `dongle_a2dp_source_init()`  [INFERRED]
-  firmware/src/bluetooth.c → src/core/a2dp_source.c
-- `a2dp_sig_disconnected()` --calls--> `dongle_a2dp_source_reset()`  [INFERRED]
-  firmware/src/bluetooth.c → src/core/a2dp_source.c
-- `a2dp_sig_connected()` --calls--> `dongle_a2dp_source_set_preferences()`  [INFERRED]
-  firmware/src/bluetooth.c → src/core/a2dp_source.c
+- `main()` --calls--> `xTaskCreate()`  [INFERRED]
+  firmware/main.c → tests/usb_gamepad_backend_test.c
+- `is_host_addr_blocked()` --calls--> `dongle_blocklist_contains()`  [INFERRED]
+  firmware/src/bluetooth.c → src/core/device_blocklist.c
+- `hfp_dlc_recv_cb()` --calls--> `dongle_hfp_ag_feed()`  [INFERRED]
+  firmware/src/bluetooth.c → src/core/hfp_ag.c
 
 ## Import Cycles
 - None detected.
 
-## Communities (81 total, 23 thin omitted)
+## Communities (92 total, 28 thin omitted)
 
 ### Community 0 - "a2dp_source.c"
-Cohesion: 0.14
-Nodes (36): dongle_a2dp_remote_sep_t, dongle_a2dp_source_callbacks_t, dongle_a2dp_source_t, build_codec_config(), classify_codec(), codec_for_local_seid(), dongle_a2dp_source_close(), dongle_a2dp_source_connect() (+28 more)
+Cohesion: 0.12
+Nodes (40): a2dp_on_state_cb(), a2dp_sig_connected(), dongle_a2dp_remote_sep_t, dongle_a2dp_source_callbacks_t, dongle_a2dp_source_t, dongle_a2dp_stream_state_t, build_codec_config(), classify_codec() (+32 more)
 
 ### Community 1 - "protocol.mjs"
 Cohesion: 0.16
 Nodes (21): handleApplyProfile(), resetSnapshot(), AUDIO_CODEC, audioCodecLabel(), CAPABILITY, DUALSENSE_POLL_RATE, dualsensePollRateLabel(), formatAddress() (+13 more)
 
-### Community 2 - "FakeDevice"
+### Community 2 - "argparse"
 Cohesion: 0.16
 Nodes (11): FakeDevice, make_state(), UsbDeviceCheckTests, address(), format_address(), main(), check_device(), ControllerState (+3 more)
 
@@ -125,12 +136,12 @@ Cohesion: 0.14
 Nodes (41): ConvertFrom-JUnitXml(), ConvertTo-NormalizedPathForCompare(), Find-BouffaloSdkBase(), Find-CMakeTools(), Find-CommandExe(), Find-FirmwareTools(), Find-FirstExistingFile(), Find-HostCompilerInfo() (+33 more)
 
 ### Community 4 - "bluetooth.c"
-Cohesion: 0.04
-Nodes (29): a2dp_open_media_cb(), a2dp_send_l2cap(), a2dp_sig_recv(), a2dp_sig_send_cb(), allow_role_switch(), configure_packet_type(), configure_qos(), configure_supervision_timeout() (+21 more)
+Cohesion: 0.05
+Nodes (26): a2dp_open_media_cb(), a2dp_send_l2cap(), a2dp_sig_recv(), a2dp_sig_send_cb(), allow_role_switch(), configure_packet_type(), configure_qos(), configure_supervision_timeout() (+18 more)
 
 ### Community 5 - "usb_hid_transport.c"
-Cohesion: 0.12
-Nodes (26): dongle_usb_hid_get_feature(), dongle_usb_hid_reply(), dongle_usb_hid_reply_seen(), dongle_usb_hid_reset(), dongle_usb_hid_set_feature(), dongle_usb_hid_take(), lock(), unlock() (+18 more)
+Cohesion: 0.13
+Nodes (27): dongle_usb_hid_get_feature(), dongle_usb_hid_reply(), dongle_usb_hid_reply_seen(), dongle_usb_hid_reset(), dongle_usb_hid_set_feature(), dongle_usb_hid_take(), lock(), unlock() (+19 more)
 
 ### Community 6 - "time"
 Cohesion: 0.14
@@ -145,28 +156,28 @@ Cohesion: 0.25
 Nodes (5): dongle_status_led_set_ota(), dongle_status_led_start(), set_rgb_channel_enabled(), set_rgb_mask(), status_led_task()
 
 ### Community 9 - "bl616_pt_check.py"
-Cohesion: 0.24
+Cohesion: 0.25
 Nodes (8): _decode_name(), _extract_active_fw(), format_report(), _infer_base_offset(), inspect_dump(), main(), _parse_int_auto(), parse_table()
 
 ### Community 10 - "usb_hid_check.py"
 Cohesion: 0.11
-Nodes (22): HidCheckTests, _request(), block_device(), decode_blocklist(), decode_dualsense_metrics(), decode_mic_state(), feature_fragments(), find_windows_hid_devices() (+14 more)
+Nodes (26): HidCheckTests, _request(), block_device(), decode_blocklist(), decode_dualsense_metrics(), decode_mic_state(), decode_profile_state(), feature_fragments() (+18 more)
 
 ### Community 11 - "usb_gamepad.c"
-Cohesion: 0.13
-Nodes (24): dongle_bluetooth_local_address(), ds_audio_received(), active_gamepad_count(), dongle_usb_gamepad_sink(), dongle_usb_gamepad_test(), ds_poll_min_gap_ticks(), ds_sensor_ts_step(), encode_gamepad_report() (+16 more)
+Cohesion: 0.11
+Nodes (27): dongle_bluetooth_local_address(), active_gamepad_count(), dongle_usb_gamepad_diagnostics(), dongle_usb_gamepad_dualsense_raw(), dongle_usb_gamepad_event(), dongle_usb_gamepad_ota_is_suspended(), dongle_usb_gamepad_test(), ds_poll_min_gap_ticks() (+19 more)
 
 ### Community 12 - "bumble_stress_test.py"
-Cohesion: 0.10
-Nodes (34): radio_state(), BumbleProcess, compute_radio_deltas(), disconnect_targets(), evaluate_audio_metrics(), evaluate_controller_metrics(), evaluate_heap_stability(), HardwareTestRunner (+26 more)
+Cohesion: 0.11
+Nodes (30): radio_state(), BumbleProcess, compute_radio_deltas(), disconnect_targets(), evaluate_audio_metrics(), evaluate_controller_metrics(), evaluate_heap_stability(), HardwareTestRunner (+22 more)
 
 ### Community 13 - "with"
 Cohesion: 0.06
 Nodes (37): concurrency, cancel-in-progress, group, name, runs-on, steps, name, runs-on (+29 more)
 
-### Community 14 - "bumble_stress_test.py"
-Cohesion: 0.13
-Nodes (15): build_music_like_pcm(), build_sine_tone_pcm(), play_tone_stream_windows(), analyze_pcm16_mono(), analyze_sbc_rtp_packet(), _dongle_vid_pid_tags(), _find_windows_wave_device(), find_windows_wavein_device() (+7 more)
+### Community 14 - "mic_pipeline.c"
+Cohesion: 0.17
+Nodes (17): dongle_mic_pipeline_desired_ds_slot(), dongle_mic_pipeline_desired_hfp_sco(), dongle_mic_pipeline_feed_dualsense_opus(), dongle_mic_pipeline_init(), dongle_mic_pipeline_metrics(), drain_opus_ring(), drain_sco_ring(), feed_sco_msbc_chunk() (+9 more)
 
 ### Community 15 - "output_profile_test.c"
 Cohesion: 0.23
@@ -176,33 +187,33 @@ Nodes (17): axis12(), dongle_output_encode(), dongle_switch_reply(), le16(), sti
 Cohesion: 0.06
 Nodes (37): GH_TOKEN, name, runs-on, steps, name, runs-on, steps, jobs (+29 more)
 
+### Community 17 - "usb_ota_task"
+Cohesion: 0.15
+Nodes (25): dongle_bluetooth_active_audio_codec(), dongle_bluetooth_ready(), dongle_bluetooth_set_audio_codec(), abort_session(), begin_update(), finish_update(), handle_device_command(), handle_device_state() (+17 more)
+
 ### Community 18 - "usb_gamepad_backend_test.c"
-Cohesion: 0.11
-Nodes (14): assert_fifo_exclusivity(), complete_both(), deliver_out(), dongle_usb_profile(), dongle_usb_profile_dualsense_poll_rate(), dongle_usb_profile_gamepad_count(), dongle_usb_profile_gamepad_first_interface(), dongle_usb_profile_gamepad_out_ep() (+6 more)
+Cohesion: 0.10
+Nodes (13): assert_fifo_exclusivity(), deliver_out(), dongle_usb_profile(), dongle_usb_profile_dualsense_poll_rate(), dongle_usb_profile_gamepad_count(), dongle_usb_profile_gamepad_first_interface(), dongle_usb_profile_gamepad_out_ep(), dongle_usb_profile_mgmt_interface() (+5 more)
 
 ### Community 19 - "xTaskNotifyGive"
-Cohesion: 0.18
+Cohesion: 0.20
 Nodes (18): dongle_bluetooth_dualsense_feature(), dongle_bluetooth_dualsense_metrics(), dongle_bluetooth_dualsense_mic_active(), dongle_bluetooth_send_dualsense_audio_haptics(), dongle_bluetooth_send_dualsense_feature(), dongle_bluetooth_send_dualsense_output(), dongle_bluetooth_send_dualsense_output_ex(), dongle_bluetooth_set_dualsense_audio_mute() (+10 more)
-
-### Community 20 - "string"
-Cohesion: 0.15
-Nodes (6): main(), reset_cap(), fragment(), dongle_usb_profile_report_descriptor(), dongle_usb_gamepad_generic_descriptor(), xTaskGetTickCount()
 
 ### Community 21 - "app.mjs"
 Cohesion: 0.12
 Nodes (31): activateTab(), applyTheme(), capabilityNames(), discoveryEntries, elements, formatRumbleGainLabel(), handleApplyMicSource(), handleApplyRumbleGain() (+23 more)
 
 ### Community 22 - "usb_profiles.c"
-Cohesion: 0.12
-Nodes (37): dongle_bluetooth_active_audio_codec(), dongle_bluetooth_set_audio_codec(), dongle_bluetooth_set_usb_sample_rate(), audio_received(), usbd_audio_close(), usbd_audio_get_sampling_freq(), usbd_audio_open(), usbd_audio_set_sampling_freq() (+29 more)
+Cohesion: 0.17
+Nodes (25): dongle_bluetooth_set_usb_sample_rate(), audio_received(), usbd_audio_close(), usbd_audio_get_sampling_freq(), usbd_audio_open(), usbd_audio_set_sampling_freq(), dongle_usb_gamepad_generic_descriptor(), usb_ota_config_descriptor_callback() (+17 more)
 
 ### Community 23 - "deploy-pages.yml"
 Cohesion: 0.07
 Nodes (31): runs-on, steps, concurrency, cancel-in-progress, group, environment, needs, runs-on (+23 more)
 
 ### Community 24 - "main.c"
-Cohesion: 0.15
-Nodes (3): dongle_log_runtime_stats(), vAssertCalled(), vAssertCalledAt()
+Cohesion: 0.20
+Nodes (4): dongle_log_runtime_stats(), main(), vAssertCalled(), vAssertCalledAt()
 
 ### Community 25 - "ds_audio_task"
 Cohesion: 0.29
@@ -217,28 +228,24 @@ Cohesion: 0.08
 Nodes (23): default, description, required, description, inputs, board, out-dir, name (+15 more)
 
 ### Community 28 - "usb_ota_service.c"
-Cohesion: 0.09
-Nodes (33): avrcp_chain(), dongle_bluetooth_command(), dongle_bluetooth_ready(), dongle_usb_audio_event(), dongle_usb_audio_is_streaming(), dongle_usb_gamepad_diagnostics(), dongle_usb_gamepad_event(), abort_session() (+25 more)
+Cohesion: 0.17
+Nodes (7): package_header_is_valid(), packet_checksum(), read_frame(), read_u16_le(), read_u32_le(), usb_read_byte(), usb_read_exact()
 
 ### Community 30 - "hfp_ag.c"
-Cohesion: 0.41
-Nodes (7): dongle_hfp_ag_feed(), dongle_hfp_ag_request_codec(), emit_str(), handle_line(), parse_codec_list(), parse_uint(), starts_with_ci()
+Cohesion: 0.30
+Nodes (9): dongle_hfp_ag_feed(), dongle_hfp_ag_request_codec(), emit_str(), handle_line(), parse_codec_list(), parse_uint(), starts_with_ci(), main() (+1 more)
 
-### Community 31 - "deepseek_runner.py"
-Cohesion: 0.06
-Nodes (18): DeepSeekRunnerTests, _fake_urlopen(), _FakeHttpResponse, build_arg_parser(), build_request_payload(), build_user_prompt(), capture_git_diff(), _forbidden_input_reason() (+10 more)
+### Community 31 - "main"
+Cohesion: 0.20
+Nodes (6): DeepSeekRunnerTests, _fake_urlopen(), build_arg_parser(), load_dotenv_values(), main(), parse_review_verdict()
 
 ### Community 32 - "dongle_usb_ota_service_start"
-Cohesion: 0.19
-Nodes (20): load_blocklist(), load_prefs(), save_prefs(), dongle_codec_crc32(), dongle_codec_read_le32(), dongle_codec_write_le32(), blocklist_is_valid(), dongle_blocklist_add() (+12 more)
-
-### Community 33 - "usb_audio.c"
-Cohesion: 0.19
-Nodes (10): dongle_a2dp_encoder_ldac_eqmid(), dongle_bluetooth_audio_metrics(), db_to_q15_gain(), dongle_usb_audio_diagnostics(), dongle_usb_audio_last_tx_error(), dongle_usb_audio_metrics(), dongle_usb_audio_playback_open(), fill_mic_frame() (+2 more)
+Cohesion: 0.18
+Nodes (21): load_blocklist(), load_prefs(), save_blocklist(), save_prefs(), dongle_codec_crc32(), dongle_codec_read_le32(), dongle_codec_write_le32(), blocklist_is_valid() (+13 more)
 
 ### Community 34 - "bluetooth_storage.c"
-Cohesion: 0.27
-Nodes (6): dongle_bluetooth_storage_bind(), path_for(), __wrap_easyflash_init(), __wrap_ef_del_env(), __wrap_ef_get_env_blob_offset(), __wrap_ef_set_env_blob()
+Cohesion: 0.36
+Nodes (5): path_for(), __wrap_easyflash_init(), __wrap_ef_del_env(), __wrap_ef_get_env_blob_offset(), __wrap_ef_set_env_blob()
 
 ### Community 35 - "build_web_pages.mjs"
 Cohesion: 0.16
@@ -248,9 +255,13 @@ Nodes (11): buildWebPages(), DEFAULT_OUT_DIR, DEFAULT_SOURCE_DIR, isInsideDir(),
 Cohesion: 0.25
 Nodes (7): concurrency, cancel-in-progress, group, jobs, name, permissions, contents
 
+### Community 37 - "pathlib"
+Cohesion: 0.13
+Nodes (5): Bl616PtCheckTests, _build_bfpt_table(), _build_dual_8k_dump(), _build_sbc_rtp_packet(), UsbAudioCheckTests
+
 ### Community 38 - "a2dp_encoder.c"
 Cohesion: 0.08
-Nodes (35): aac_target_bitrate(), dongle_a2dp_encoder_close(), dongle_a2dp_encoder_encode(), dongle_a2dp_encoder_frame_samples(), dongle_a2dp_encoder_on_tx_congestion(), dongle_a2dp_encoder_on_tx_healthy(), dongle_a2dp_encoder_open(), dongle_a2dp_encoder_set_controller_active() (+27 more)
+Nodes (35): aac_target_bitrate(), dongle_a2dp_encoder_close(), dongle_a2dp_encoder_encode(), dongle_a2dp_encoder_frame_samples(), dongle_a2dp_encoder_ldac_eqmid(), dongle_a2dp_encoder_on_tx_congestion(), dongle_a2dp_encoder_on_tx_healthy(), dongle_a2dp_encoder_open() (+27 more)
 
 ### Community 39 - "force"
 Cohesion: 0.20
@@ -289,74 +300,98 @@ Cohesion: 0.07
 Nodes (21): build_feature_report(), build_input_report_01(), build_input_report_31(), ds_crc32(), DualSenseProtocolState, DualSenseTelemetry, main(), make_hid_sdp_records() (+13 more)
 
 ### Community 48 - "make_handlers"
-Cohesion: 0.07
-Nodes (22): build_codec_capabilities(), classify_configured_codec(), main(), parse_args(), resolve_profile_settings(), run_sink(), _disable_scan(), on_avdtp_connection() (+14 more)
+Cohesion: 0.06
+Nodes (25): build_codec_capabilities(), classify_configured_codec(), classify_configured_stream(), main(), parse_args(), resolve_profile_settings(), run_sink(), _disable_scan() (+17 more)
 
 ### Community 49 - "refreshAll"
 Cohesion: 0.29
 Nodes (20): appendLog(), handleBlockAddress(), handleDisconnectAddress(), handlePairDevice(), handleRemoveAudio(), handleRemoveSlot(), handleSelectSlot(), handleUnblockAddress() (+12 more)
 
+### Community 50 - "vTaskNotifyGiveFromISR"
+Cohesion: 0.22
+Nodes (10): db_to_q15_gain(), dongle_usb_audio_event(), ds_audio_received(), fill_mic_frame(), mic_sent(), notify_ota_task(), usb_ota_event_handler(), usb_write() (+2 more)
+
 ### Community 51 - "dualsense.c"
-Cohesion: 0.08
-Nodes (43): dongle_mic_pipeline_desired_ds_slot(), dongle_mic_pipeline_desired_hfp_sco(), dongle_mic_pipeline_feed_dualsense_opus(), dongle_mic_pipeline_init(), dongle_mic_pipeline_metrics(), drain_opus_ring(), drain_sco_ring(), feed_sco_msbc_chunk() (+35 more)
+Cohesion: 0.16
+Nodes (27): gamepad_out_complete(), dongle_dualsense_bt_feature_to_usb(), dongle_dualsense_bt_to_usb_input(), dongle_dualsense_bt_unlock_leds(), dongle_dualsense_crc32(), dongle_dualsense_feature_size(), dongle_dualsense_from_ps4_output(), dongle_dualsense_from_switch_rumble() (+19 more)
 
 ### Community 52 - "dongle_usb_ota_service_start"
-Cohesion: 0.16
-Nodes (14): main(), dongle_bluetooth_set_rumble_gain(), dongle_usb_audio_attach(), dongle_usb_audio_attach_headphone(), dongle_usb_gamepad_attach(), dongle_usb_gamepad_register(), attach_usb_stack(), dongle_usb_ota_service_start() (+6 more)
+Cohesion: 0.13
+Nodes (16): dongle_bluetooth_bind_blocklist(), dongle_bluetooth_set_rumble_gain(), dongle_bluetooth_storage_bind(), dongle_usb_audio_attach(), dongle_usb_audio_attach_headphone(), dongle_usb_audio_register(), dongle_usb_gamepad_attach(), dongle_usb_gamepad_register() (+8 more)
 
 ### Community 54 - "uart_monitor.py"
-Cohesion: 0.15
-Nodes (4): UartMonitorTest, UartCapture, main(), open_uart()
+Cohesion: 0.31
+Nodes (3): UartMonitorTest, main(), open_uart()
 
 ### Community 55 - "disconnected"
-Cohesion: 0.18
-Nodes (17): a2dp_media_connected(), a2dp_on_controller_coex_changed(), a2dp_sig_connected(), accept_control(), accept_input(), avdtp_l2cap_accept(), channel_disconnected(), channel_peer() (+9 more)
+Cohesion: 0.26
+Nodes (12): a2dp_on_controller_coex_changed(), channel_disconnected(), channel_peer(), control_connected(), disconnected(), dongle_bluetooth_connected(), effective_a2dp_codec(), input_connected() (+4 more)
 
 ### Community 56 - "publish-nightly"
 Cohesion: 0.40
 Nodes (5): publish-nightly, if, name, needs, runs-on
 
-### Community 57 - "dongle_usb_audio_streaming"
-Cohesion: 0.33
-Nodes (6): a2dp_media_disconnected(), a2dp_on_state_cb(), a2dp_sig_disconnected(), dongle_usb_audio_streaming(), dongle_a2dp_stream_state_t, mock_on_state()
+### Community 57 - "find_peer"
+Cohesion: 0.16
+Nodes (13): a2dp_media_connected(), a2dp_media_disconnected(), a2dp_on_error_cb(), a2dp_sig_disconnected(), accept_control(), accept_input(), audio_failure(), avdtp_l2cap_accept() (+5 more)
 
 ### Community 58 - "dualsense_haptics.c"
-Cohesion: 0.20
-Nodes (14): dongle_usb_audio_get_rumble_gain(), dongle_usb_audio_register(), dongle_usb_audio_set_rumble_gain(), abs_diff_u8(), abs_s16_le(), dongle_ds_haptics_get_gain(), dongle_ds_haptics_init(), dongle_ds_haptics_process_4ch() (+6 more)
+Cohesion: 0.21
+Nodes (13): dongle_usb_audio_get_rumble_gain(), dongle_usb_audio_set_rumble_gain(), abs_diff_u8(), abs_s16_le(), dongle_ds_haptics_get_gain(), dongle_ds_haptics_init(), dongle_ds_haptics_process_4ch(), dongle_ds_haptics_set_gain() (+5 more)
+
+### Community 59 - "hfp_ag_sync_mic_state"
+Cohesion: 0.38
+Nodes (7): hfp_ag_reset_state(), hfp_ag_sync_mic_state(), hfp_dlc_connected_cb(), hfp_dlc_disconnected_cb(), hfp_dlc_recv_cb(), hfp_rfcomm_tx(), dongle_hfp_ag_init()
+
+### Community 60 - "usb_audio_check.py"
+Cohesion: 0.13
+Nodes (15): build_music_like_pcm(), build_sine_tone_pcm(), play_tone_stream_windows(), analyze_pcm16_mono(), analyze_sbc_rtp_packet(), _dongle_vid_pid_tags(), _find_windows_wave_device(), find_windows_wavein_device() (+7 more)
+
+### Community 62 - "audio_stream.c"
+Cohesion: 0.21
+Nodes (13): copy_from_ring(), copy_into_ring(), dongle_audio_format_is_supported(), dongle_audio_sbc_rtp_timestamp(), dongle_audio_stream_init(), dongle_audio_stream_read(), dongle_audio_stream_reset(), dongle_audio_stream_write() (+5 more)
 
 ### Community 66 - "radio_task"
-Cohesion: 0.09
-Nodes (29): a2dp_on_error_cb(), address_out(), alloc_idle_peer_locked(), audio_failure(), configure_page_scan_activity(), connected(), disable_default_link_policy(), dongle_bluetooth_remove_audio() (+21 more)
+Cohesion: 0.10
+Nodes (26): address_out(), alloc_idle_peer_locked(), avrcp_chain(), configure_page_scan_activity(), connected(), disable_default_link_policy(), dongle_bluetooth_command(), dongle_bluetooth_remove_audio() (+18 more)
 
 ### Community 67 - "suspend_other_tasks_for_ota"
-Cohesion: 0.18
-Nodes (20): vApplicationStackOverflowHook(), dongle_bluetooth_ota_is_suspended(), dongle_bluetooth_set_ota_suspended(), dongle_mic_pipeline_ota_is_suspended(), dongle_mic_pipeline_set_hfp_state(), dongle_mic_pipeline_set_ota_suspended(), dongle_mic_pipeline_set_source(), dongle_usb_audio_ota_is_suspended() (+12 more)
+Cohesion: 0.20
+Nodes (18): vApplicationStackOverflowHook(), dongle_bluetooth_ota_is_suspended(), dongle_bluetooth_set_ota_suspended(), dongle_mic_pipeline_ota_is_suspended(), dongle_mic_pipeline_set_hfp_state(), dongle_mic_pipeline_set_ota_suspended(), dongle_mic_pipeline_set_source(), dongle_usb_audio_ota_is_suspended() (+10 more)
 
 ### Community 72 - "wireEvents"
 Cohesion: 0.44
 Nodes (10): disconnectClient(), handleAbortOta(), handleDiscover(), handleUploadOta(), setStatus(), stopAutoRefresh(), syncUiEnabled(), updateProfileCardSelection() (+2 more)
 
-### Community 91 - "pathlib"
-Cohesion: 0.08
-Nodes (7): Bl616PtCheckTests, _build_bfpt_table(), _build_dual_8k_dump(), BumbleA2dpSinkEmulatorTests, BumbleDualSenseEmulatorTests, M62FlashPlanTests, _parse_jobs()
+### Community 78 - "deepseek_runner.py"
+Cohesion: 0.21
+Nodes (4): capture_git_diff(), invoke_deepseek_api(), _redact_secret(), _resolve_git_executable()
+
+### Community 81 - "Path"
+Cohesion: 0.32
+Nodes (4): build_user_prompt(), _forbidden_input_reason(), _format_numbered_file(), _read_text_input()
+
+### Community 82 - "build_request_payload"
+Cohesion: 0.25
+Nodes (3): build_request_payload(), normalize_reasoning_effort(), role_system_prompt()
 
 ## Knowledge Gaps
-- **23 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **28 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `run_dualsense()` connect `bumble_dualsense.py` to `bumble_dualsense.py`?**
-  _High betweenness centrality (0.026) - this node is a cross-community bridge._
+- **Why does `radio_task()` connect `radio_task` to `a2dp_source.c`, `suspend_other_tasks_for_ota`, `bluetooth.c`, `mic_pipeline.c`, `xTaskNotifyGive`, `dualsense.c`, `disconnected`, `find_peer`, `hfp_ag_sync_mic_state`, `hfp_ag.c`?**
+  _High betweenness centrality (0.025) - this node is a cross-community bridge._
 - **Are the 33 inferred relationships involving `usb_ota_task()` (e.g. with `dongle_log_runtime_stats()` and `dongle_bluetooth_audio_metrics()`) actually correct?**
   _`usb_ota_task()` has 33 INFERRED edges - model-reasoned connections that need verification._
 - **Should `a2dp_source.c` be split into smaller, more focused modules?**
-  _Cohesion score 0.14059196617336153 - nodes in this community are weakly interconnected._
-- **Why does `usb_ota_task()` connect `usb_ota_service.c` to `dongle_usb_ota_service_start`, `usb_audio.c`, `radio_task`, `suspend_other_tasks_for_ota`, `bluetooth.c`, `dualsense_haptics.c`, `usb_hid_transport.c`, `usb_gamepad.c`, `xTaskNotifyGive`, `dongle_usb_ota_service_start`, `dualsense.c`, `usb_profiles.c`, `main.c`, `settings_store.c`?**
-  _High betweenness centrality (0.025) - this node is a cross-community bridge._
+  _Cohesion score 0.12411347517730496 - nodes in this community are weakly interconnected._
+- **Why does `usb_ota_task()` connect `usb_ota_task` to `dongle_usb_ota_service_start`, `radio_task`, `suspend_other_tasks_for_ota`, `bluetooth.c`, `dualsense_haptics.c`, `a2dp_encoder.c`, `usb_hid_transport.c`, `usb_gamepad.c`, `mic_pipeline.c`, `vTaskNotifyGiveFromISR`, `xTaskNotifyGive`, `dongle_usb_ota_service_start`, `usb_profiles.c`, `main.c`, `settings_store.c`, `usb_ota_service.c`?**
+  _High betweenness centrality (0.019) - this node is a cross-community bridge._
 - **Are the 19 inferred relationships involving `radio_task()` (e.g. with `dongle_mic_pipeline_desired_ds_slot()` and `dongle_mic_pipeline_desired_hfp_sco()`) actually correct?**
   _`radio_task()` has 19 INFERRED edges - model-reasoned connections that need verification._
 - **Should `windows.ps1` be split into smaller, more focused modules?**
   _Cohesion score 0.1406423034330011 - nodes in this community are weakly interconnected._
-- **Why does `radio_task()` connect `radio_task` to `a2dp_source.c`, `usb_audio.c`, `suspend_other_tasks_for_ota`, `bluetooth.c`, `dualsense.c`, `xTaskNotifyGive`, `disconnected`, `dongle_usb_audio_streaming`, `usb_ota_service.c`, `hfp_ag.c`?**
+- **Why does `audio_task()` connect `a2dp_encoder.c` to `usb_audio.c`, `suspend_other_tasks_for_ota`, `bluetooth.c`, `vTaskNotifyGiveFromISR`, `usb_gamepad_backend_test.c`, `disconnected`, `audio_stream.c`?**
   _High betweenness centrality (0.019) - this node is a cross-community bridge._

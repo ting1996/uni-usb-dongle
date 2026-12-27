@@ -1,6 +1,7 @@
 #include "dongle/usb_audio.h"
 #include "dongle/a2dp_encoder.h"
 #include "dongle/a2dp_packetizer.h"
+#include "dongle/audio_pacer.h"
 #include "dongle/audio_stream.h"
 #include "dongle/bluetooth.h"
 #include "dongle/dualsense_audio.h"
@@ -455,8 +456,10 @@ static void audio_task(void *unused)
     static uint8_t media_pdu[1024];
     bool enc_open = false;
     bool enc_ctrl_active = false;
-    uint64_t epoch = 0, frames = 0, last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0, last_err_log_us = 0;
-    uint64_t quality_up_interval_us = 10000000ULL;
+    dongle_audio_pacer_t pacer;
+    dongle_audio_pacer_reset(&pacer);
+    uint64_t last_congestion_us = 0, last_quality_up_us = 0, last_ovf_log_us = 0, last_err_log_us = 0;
+    uint64_t quality_up_interval_us = 15000000ULL;
     uint32_t last_ovf_logged = 0U;
     uint64_t usb_frac = 0ULL;
     for (;;) {
@@ -474,7 +477,7 @@ static void audio_task(void *unused)
                 dongle_a2dp_encoder_close();
                 enc_open = false;
             }
-            epoch = frames = 0;
+            dongle_audio_pacer_reset(&pacer);
             usb_frac = 0ULL;
             vTaskSuspend(NULL);
             continue;
@@ -496,7 +499,7 @@ static void audio_task(void *unused)
             dongle_audio_stream_reset(&pcm);
             pcm_reset_pending = false;
             taskEXIT_CRITICAL();
-            epoch = frames = 0;
+            dongle_audio_pacer_reset(&pacer);
             usb_frac = 0ULL;
         }
         size_t available = atomic_load_explicit(&pcm.write_cursor, memory_order_acquire) -
@@ -512,7 +515,7 @@ static void audio_task(void *unused)
                 dongle_a2dp_encoder_close();
                 enc_open = false;
             }
-            epoch = frames = 0;
+            dongle_audio_pacer_reset(&pacer);
             usb_frac = 0ULL;
             if (available) {
                 size_t discarded;
@@ -529,7 +532,7 @@ static void audio_task(void *unused)
                                          ctrl_active) == 0) {
                 enc_open = true;
                 enc_ctrl_active = ctrl_active;
-                quality_up_interval_us = 10000000ULL;
+                quality_up_interval_us = 15000000ULL;
                 last_quality_up_us = bflb_mtimer_get_time_us();
             } else {
                 enc_open = false;
@@ -537,7 +540,7 @@ static void audio_task(void *unused)
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
-            epoch = frames = 0;
+            dongle_audio_pacer_reset(&pacer);
             usb_frac = 0ULL;
         }
         const bool ctrl_active_now = (dongle_bluetooth_connected() & 0x03U) != 0U;
@@ -567,35 +570,22 @@ static void audio_task(void *unused)
                    (unsigned long)overflows, (unsigned long)usb_rate,
                    (unsigned long)bt_rate, (unsigned)available, (unsigned long)errors);
         }
-        if (!epoch) {
-            size_t prebuf = (size_t)((usb_rate * 30ULL) / 1000ULL) * 4U;
-            const size_t max_prebuf = sizeof(storage) / 4U;
-            if (prebuf > max_prebuf) prebuf = max_prebuf;
-            if (available < (prebuf > usb_bytes ? prebuf : usb_bytes)) {
-                vTaskDelay(1);
-                continue;
-            }
-            epoch = now;
-            frames = 0;
+        taskENTER_CRITICAL();
+        const uint64_t rx_us = last_audio_rx_us;
+        taskEXIT_CRITICAL();
+        bool pacer_underflow = false;
+        bool pacer_congestion = false;
+        const dongle_audio_pacer_action_t pace = dongle_audio_pacer_step(
+            &pacer, now, rx_us, available, usb_bytes, bt_frames,
+            usb_rate, bt_rate, sizeof(storage),
+            &pacer_underflow, &pacer_congestion);
+        if (pacer_underflow) {
+            ++underflows;
         }
-        size_t high_water = (size_t)((usb_rate * 50ULL) / 1000ULL) * 4U;
-        const size_t max_high_water = (sizeof(storage) * 3U) / 8U;
-        if (high_water > max_high_water) high_water = max_high_water;
-        const size_t low_water = (size_t)((usb_rate * 15ULL) / 1000ULL) * 4U;
-        if (available < high_water && now >= epoch &&
-            (now - epoch) * bt_rate < frames * 1000000ULL) {
-            vTaskDelay(1);
-            continue;
-        }
-        if (available < usb_bytes) {
-            taskENTER_CRITICAL();
-            const uint64_t rx_us = last_audio_rx_us;
-            taskEXIT_CRITICAL();
-            if (now >= rx_us && (now - rx_us) <= 15000ULL) {
-                ++underflows;
+        if (pace == DONGLE_AUDIO_PACER_WAIT) {
+            if (pacer_underflow) {
+                usb_frac = 0ULL;
             }
-            epoch = frames = 0;
-            usb_frac = 0ULL;
             vTaskDelay(1);
             continue;
         }
@@ -638,7 +628,7 @@ static void audio_task(void *unused)
                         const size_t cur_avail =
                             atomic_load_explicit(&pcm.write_cursor, memory_order_acquire) -
                             atomic_load_explicit(&pcm.read_cursor, memory_order_relaxed);
-                        if (retries >= 6U && cur_avail > (sizeof(storage) * 15U) / 16U) {
+                        if (retries >= 6U && cur_avail > (sizeof(storage) * 7U) / 8U) {
                             break;
                         }
                         vTaskDelay(pdMS_TO_TICKS(1));
@@ -646,8 +636,8 @@ static void audio_task(void *unused)
                 }
                 const uint32_t snd_dt = (uint32_t)(bflb_mtimer_get_time_us() - t_snd0);
                 if (pdu_len > 0U &&
-                    (retries >= 4U || snd_dt >= 8000U || available > (sizeof(storage) / 2U)) &&
-                    now - last_congestion_us >= 250000ULL) {
+                    (pacer_congestion || retries >= 1U || snd_dt >= 6000U) &&
+                    now - last_congestion_us >= 200000ULL) {
                     last_congestion_us = now;
                     last_quality_up_us = now;
                     if (quality_up_interval_us < 60000000ULL) {
@@ -658,17 +648,17 @@ static void audio_task(void *unused)
                     }
                     dongle_a2dp_encoder_on_tx_congestion();
                 } else if (!ctrl_active_now && pdu_len > 0U &&
+                           !pacer_congestion &&
                            snd_rc >= 0 && retries == 0U && snd_dt < 4000U &&
-                           available < high_water &&
                            now - last_congestion_us >= quality_up_interval_us &&
                            now - last_quality_up_us >= quality_up_interval_us) {
                     last_quality_up_us = now;
                     dongle_a2dp_encoder_on_tx_healthy();
                     if (now - last_congestion_us >= 60000000ULL &&
-                        quality_up_interval_us > 10000000ULL) {
+                        quality_up_interval_us > 15000000ULL) {
                         quality_up_interval_us /= 2ULL;
-                        if (quality_up_interval_us < 10000000ULL) {
-                            quality_up_interval_us = 10000000ULL;
+                        if (quality_up_interval_us < 15000000ULL) {
+                            quality_up_interval_us = 15000000ULL;
                         }
                     }
                 }
@@ -684,22 +674,9 @@ static void audio_task(void *unused)
                     }
                 } else {
                     sent += (uint32_t)(bt_frames * 4U);
-                    if (pdu_len > 0U && available >= high_water) {
-                        vTaskDelay(pdMS_TO_TICKS(2));
-                    }
                 }
             } else {
                 ++errors;
-            }
-            frames += bt_frames;
-            const uint64_t after_us = bflb_mtimer_get_time_us();
-            if (available < low_water && epoch + 200ULL < after_us) {
-                epoch += 200ULL;
-            }
-            if (after_us > epoch && (after_us - epoch) * bt_rate >
-                frames * 1000000ULL + (uint64_t)bt_rate * 60000ULL) {
-                epoch = frames = 0;
-                usb_frac = 0ULL;
             }
         }
     }

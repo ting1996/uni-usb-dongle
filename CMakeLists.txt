@@ -12,6 +12,7 @@ include(CTest)
 add_library(dongle_core
     src/core/a2dp_packetizer.c
     src/core/a2dp_source.c
+    src/core/audio_pacer.c
     src/core/audio_stream.c
     src/core/device_blocklist.c
     src/core/device_catalog.c
@@ -100,6 +101,13 @@ if(BUILD_TESTING)
         target_compile_options(audio_stream_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     endif()
     add_test(NAME audio_stream COMMAND audio_stream_test)
+
+    add_executable(audio_pacer_test tests/audio_pacer_test.c)
+    target_link_libraries(audio_pacer_test PRIVATE dongle_core)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(audio_pacer_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME audio_pacer COMMAND audio_pacer_test)
 
     add_executable(device_catalog_test tests/device_catalog_test.c)
     target_link_libraries(device_catalog_test PRIVATE dongle_core)
